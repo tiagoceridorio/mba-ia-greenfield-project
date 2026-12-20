@@ -8,6 +8,7 @@ import { createTestDataSource } from '../test/create-test-data-source';
 import { User } from '../users/entities/user.entity';
 import { Video } from './entities/video.entity';
 import { VideosModule } from './videos.module';
+import { VideosService } from './videos.service';
 
 const ALL_ENTITIES = [User, Channel, RefreshToken, VerificationToken, Video];
 
@@ -24,6 +25,7 @@ describe('VideosModule', () => {
     expect(
       module.get(getRepositoryToken(Video), { strict: false }),
     ).toBeDefined();
+    expect(module.get(VideosService)).toBeInstanceOf(VideosService);
     await module.close();
   }, 30000);
 });

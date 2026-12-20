@@ -1,0 +1,432 @@
+import type { ConfigType } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import { getRepositoryToken } from '@nestjs/typeorm';
+import { QueryFailedError } from 'typeorm';
+import { ChannelsService } from '../channels/channels.service';
+import type { Channel } from '../channels/entities/channel.entity';
+import storageConfig from '../config/storage.config';
+import videoConfig from '../config/video.config';
+import { StorageService, type StoredPart } from '../storage/storage.service';
+import { Video, VideoStatus } from './entities/video.entity';
+import { VideoProcessingQueue } from './queue/video-processing.queue';
+import { SLUG_MAX_ATTEMPTS } from './videos.constants';
+import {
+  ChannelNotFoundException,
+  InvalidPartNumberException,
+  InvalidVideoStateException,
+  UploadIncompleteException,
+  UploadSizeMismatchException,
+  VideoNotFoundException,
+} from './videos.exceptions';
+import { VideosService } from './videos.service';
+
+const PART_SIZE = 67108864;
+const USER_ID = 'user-1';
+const CHANNEL: Channel = { id: 'channel-1', user_id: USER_ID } as Channel;
+const VIDEO_CONFIG = {
+  partSizeBytes: PART_SIZE,
+} as ConfigType<typeof videoConfig>;
+const STORAGE_CONFIG = {
+  publicUrlTtlSeconds: 900,
+} as ConfigType<typeof storageConfig>;
+
+function makeUniqueError(column: string): QueryFailedError {
+  const driverError = Object.assign(new Error('duplicate key'), {
+    code: '23505',
+    detail: `Key (${column})=(abc) already exists.`,
+  });
+  return new QueryFailedError('INSERT', [], driverError);
+}
+
+function makeVideo(overrides: Partial<Video> = {}): Video {
+  return Object.assign(new Video(), {
+    id: 'video-1',
+    channel_id: CHANNEL.id,
+    slug: 'AbCdEfGhIjK',
+    status: VideoStatus.RASCUNHO,
+    original_filename: 'clip.mp4',
+    declared_size_bytes: 100000000,
+    upload_id: 'upload-1',
+    original_key: 'videos/video-1/original',
+    size_bytes: null,
+    processing_started_at: null,
+    ...overrides,
+  });
+}
+
+function makeMocks() {
+  const videoRepository = {
+    insert: jest.fn<Promise<unknown>, [Partial<Video>]>(),
+    findOneBy: jest.fn<Promise<Video | null>, [Partial<Video>]>(),
+    update: jest.fn<Promise<unknown>, [string, Partial<Video>]>(),
+    delete: jest.fn<Promise<unknown>, [string]>(),
+  };
+  const channelsService = {
+    findByUserId: jest
+      .fn<Promise<Channel | null>, [string]>()
+      .mockResolvedValue(CHANNEL),
+  };
+  const storageService = {
+    createMultipartUpload: jest
+      .fn<Promise<string>, [string, string]>()
+      .mockResolvedValue('upload-1'),
+    presignUploadPart: jest
+      .fn<Promise<string>, [string, string, number, number]>()
+      .mockResolvedValue('https://storage/part'),
+    listParts: jest.fn<Promise<StoredPart[]>, [string, string]>(),
+    completeMultipartUpload: jest.fn<
+      Promise<void>,
+      [string, string, unknown]
+    >(),
+    headObject: jest.fn<
+      Promise<{ contentLength: number; contentType: string | undefined }>,
+      [string]
+    >(),
+    deleteObject: jest.fn<Promise<void>, [string]>(),
+    abortMultipartUpload: jest.fn<Promise<void>, [string, string]>(),
+  };
+  const queue = {
+    enqueue: jest.fn<Promise<void>, [string]>().mockResolvedValue(undefined),
+  };
+  return { videoRepository, channelsService, storageService, queue };
+}
+
+async function setup() {
+  const mocks = makeMocks();
+  const module = await Test.createTestingModule({
+    providers: [
+      VideosService,
+      { provide: getRepositoryToken(Video), useValue: mocks.videoRepository },
+      { provide: ChannelsService, useValue: mocks.channelsService },
+      { provide: StorageService, useValue: mocks.storageService },
+      { provide: VideoProcessingQueue, useValue: mocks.queue },
+      { provide: videoConfig.KEY, useValue: VIDEO_CONFIG },
+      { provide: storageConfig.KEY, useValue: STORAGE_CONFIG },
+    ],
+  }).compile();
+  return { service: module.get(VideosService), ...mocks };
+}
+
+/** Parts exactly as signed for a 100000000-byte video (2 parts). */
+function fullParts(): StoredPart[] {
+  return [
+    { partNumber: 1, etag: '"e1"', size: PART_SIZE },
+    { partNumber: 2, etag: '"e2"', size: 100000000 - PART_SIZE },
+  ];
+}
+
+describe('VideosService', () => {
+  describe('createDraft', () => {
+    const input = {
+      filename: 'clip.mp4',
+      size_bytes: 10737418240,
+      mime_type: 'video/mp4',
+    };
+
+    it('should open the multipart upload and insert the draft with 160 parts for 10GB', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.insert.mockResolvedValue({});
+
+      const result = await service.createDraft(USER_ID, input);
+
+      expect(result.status).toBe(VideoStatus.RASCUNHO);
+      expect(result.part_size).toBe(PART_SIZE);
+      expect(result.part_count).toBe(160);
+      expect(result.slug).toMatch(/^[A-Za-z0-9_-]{11}$/);
+      expect(storageService.createMultipartUpload).toHaveBeenCalledWith(
+        `videos/${result.id}/original`,
+        'video/mp4',
+      );
+      expect(videoRepository.insert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: result.id,
+          channel_id: CHANNEL.id,
+          slug: result.slug,
+          declared_size_bytes: 10737418240,
+          upload_id: 'upload-1',
+          original_key: `videos/${result.id}/original`,
+          original_filename: 'clip.mp4',
+        }),
+      );
+    });
+
+    it('should throw CHANNEL_NOT_FOUND without touching storage when the user has no channel', async () => {
+      const { service, channelsService, storageService } = await setup();
+      channelsService.findByUserId.mockResolvedValue(null);
+
+      await expect(service.createDraft(USER_ID, input)).rejects.toBeInstanceOf(
+        ChannelNotFoundException,
+      );
+      expect(storageService.createMultipartUpload).not.toHaveBeenCalled();
+    });
+
+    it('should draw a new slug when the slug UNIQUE constraint fires', async () => {
+      const { service, videoRepository } = await setup();
+      videoRepository.insert
+        .mockRejectedValueOnce(makeUniqueError('slug'))
+        .mockResolvedValueOnce({});
+
+      const result = await service.createDraft(USER_ID, input);
+
+      expect(videoRepository.insert).toHaveBeenCalledTimes(2);
+      const firstSlug = videoRepository.insert.mock.calls[0][0].slug;
+      const secondSlug = videoRepository.insert.mock.calls[1][0].slug;
+      expect(firstSlug).not.toBe(secondSlug);
+      expect(result.slug).toBe(secondSlug);
+    });
+
+    it('should give up after the max attempts and abort the multipart upload', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.insert.mockRejectedValue(makeUniqueError('slug'));
+
+      await expect(service.createDraft(USER_ID, input)).rejects.toBeInstanceOf(
+        QueryFailedError,
+      );
+      expect(videoRepository.insert).toHaveBeenCalledTimes(SLUG_MAX_ATTEMPTS);
+      expect(storageService.abortMultipartUpload).toHaveBeenCalledWith(
+        expect.stringMatching(/^videos\/.+\/original$/),
+        'upload-1',
+      );
+    });
+
+    it('should not retry a unique violation on another column', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.insert.mockRejectedValue(makeUniqueError('id'));
+
+      await expect(service.createDraft(USER_ID, input)).rejects.toBeInstanceOf(
+        QueryFailedError,
+      );
+      expect(videoRepository.insert).toHaveBeenCalledTimes(1);
+      expect(storageService.abortMultipartUpload).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('signPart', () => {
+    it('should sign a full-size part for a part before the last', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+
+      const result = await service.signPart(USER_ID, 'video-1', 1);
+
+      expect(result).toEqual({
+        part_number: 1,
+        url: 'https://storage/part',
+        content_length: PART_SIZE,
+        expires_in: 900,
+      });
+      expect(storageService.presignUploadPart).toHaveBeenCalledWith(
+        'videos/video-1/original',
+        'upload-1',
+        1,
+        PART_SIZE,
+      );
+    });
+
+    it('should sign the remainder for the last part', async () => {
+      const { service, videoRepository } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+
+      const result = await service.signPart(USER_ID, 'video-1', 2);
+
+      expect(result.content_length).toBe(32891136);
+    });
+
+    it('should throw INVALID_PART_NUMBER for part_count + 1', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+
+      await expect(
+        service.signPart(USER_ID, 'video-1', 3),
+      ).rejects.toBeInstanceOf(InvalidPartNumberException);
+      expect(storageService.presignUploadPart).not.toHaveBeenCalled();
+    });
+
+    it('should throw INVALID_VIDEO_STATE when the video is no longer a draft', async () => {
+      const { service, videoRepository } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(
+        makeVideo({ status: VideoStatus.PROCESSANDO, upload_id: null }),
+      );
+
+      await expect(
+        service.signPart(USER_ID, 'video-1', 1),
+      ).rejects.toBeInstanceOf(InvalidVideoStateException);
+    });
+
+    it('should throw VIDEO_NOT_FOUND for a video of another channel', async () => {
+      const { service, videoRepository } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(null);
+
+      await expect(
+        service.signPart(USER_ID, 'video-1', 1),
+      ).rejects.toBeInstanceOf(VideoNotFoundException);
+      expect(videoRepository.findOneBy).toHaveBeenCalledWith({
+        id: 'video-1',
+        channel_id: CHANNEL.id,
+      });
+    });
+  });
+
+  describe('completeUpload', () => {
+    it('should complete, move to processando and enqueue after the update', async () => {
+      const { service, videoRepository, storageService, queue } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+      storageService.listParts.mockResolvedValue(fullParts());
+      storageService.headObject.mockResolvedValue({
+        contentLength: 100000000,
+        contentType: 'video/mp4',
+      });
+
+      const result = await service.completeUpload(USER_ID, 'video-1');
+
+      expect(storageService.completeMultipartUpload).toHaveBeenCalledWith(
+        'videos/video-1/original',
+        'upload-1',
+        [
+          { partNumber: 1, etag: '"e1"' },
+          { partNumber: 2, etag: '"e2"' },
+        ],
+      );
+      expect(videoRepository.update).toHaveBeenCalledWith(
+        'video-1',
+        expect.objectContaining({
+          status: VideoStatus.PROCESSANDO,
+          upload_id: null,
+          size_bytes: 100000000,
+          processing_started_at: expect.any(Date) as Date,
+        }),
+      );
+      expect(queue.enqueue).toHaveBeenCalledWith('video-1');
+      expect(videoRepository.update.mock.invocationCallOrder[0]).toBeLessThan(
+        queue.enqueue.mock.invocationCallOrder[0],
+      );
+      expect(result.status).toBe(VideoStatus.PROCESSANDO);
+    });
+
+    it('should throw UPLOAD_INCOMPLETE and keep the multipart when a part is missing', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+      storageService.listParts.mockResolvedValue([fullParts()[0]]);
+
+      await expect(
+        service.completeUpload(USER_ID, 'video-1'),
+      ).rejects.toBeInstanceOf(UploadIncompleteException);
+      expect(storageService.completeMultipartUpload).not.toHaveBeenCalled();
+      expect(storageService.abortMultipartUpload).not.toHaveBeenCalled();
+      expect(videoRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('should throw UPLOAD_INCOMPLETE when a part has a size different from the signed one', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+      const parts = fullParts();
+      parts[1] = { ...parts[1], size: parts[1].size - 1 };
+      storageService.listParts.mockResolvedValue(parts);
+
+      await expect(
+        service.completeUpload(USER_ID, 'video-1'),
+      ).rejects.toBeInstanceOf(UploadIncompleteException);
+      expect(storageService.completeMultipartUpload).not.toHaveBeenCalled();
+    });
+
+    it('should delete the object and mark erro/SIZE_MISMATCH when the stored size differs', async () => {
+      const { service, videoRepository, storageService, queue } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+      storageService.listParts.mockResolvedValue(fullParts());
+      storageService.headObject.mockResolvedValue({
+        contentLength: 99999999,
+        contentType: 'video/mp4',
+      });
+
+      await expect(
+        service.completeUpload(USER_ID, 'video-1'),
+      ).rejects.toBeInstanceOf(UploadSizeMismatchException);
+      expect(storageService.deleteObject).toHaveBeenCalledWith(
+        'videos/video-1/original',
+      );
+      expect(videoRepository.update).toHaveBeenCalledWith('video-1', {
+        status: VideoStatus.ERRO,
+        failure_reason: 'SIZE_MISMATCH',
+        upload_id: null,
+      });
+      expect(queue.enqueue).not.toHaveBeenCalled();
+    });
+
+    it('should not propagate an enqueue failure', async () => {
+      const { service, videoRepository, storageService, queue } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+      storageService.listParts.mockResolvedValue(fullParts());
+      storageService.headObject.mockResolvedValue({
+        contentLength: 100000000,
+        contentType: 'video/mp4',
+      });
+      queue.enqueue.mockRejectedValue(new Error('valkey down'));
+
+      const result = await service.completeUpload(USER_ID, 'video-1');
+
+      expect(result.status).toBe(VideoStatus.PROCESSANDO);
+      expect(videoRepository.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('should throw VIDEO_NOT_FOUND when the user has no channel', async () => {
+      const { service, channelsService, videoRepository } = await setup();
+      channelsService.findByUserId.mockResolvedValue(null);
+
+      await expect(
+        service.completeUpload(USER_ID, 'video-1'),
+      ).rejects.toBeInstanceOf(VideoNotFoundException);
+      expect(videoRepository.findOneBy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('abortUpload', () => {
+    it('should abort the multipart and delete the draft', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(makeVideo());
+
+      await service.abortUpload(USER_ID, 'video-1');
+
+      expect(storageService.abortMultipartUpload).toHaveBeenCalledWith(
+        'videos/video-1/original',
+        'upload-1',
+      );
+      expect(videoRepository.delete).toHaveBeenCalledWith('video-1');
+    });
+
+    it('should throw INVALID_VIDEO_STATE for a video already processing', async () => {
+      const { service, videoRepository, storageService } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(
+        makeVideo({ status: VideoStatus.PROCESSANDO, upload_id: null }),
+      );
+
+      await expect(
+        service.abortUpload(USER_ID, 'video-1'),
+      ).rejects.toBeInstanceOf(InvalidVideoStateException);
+      expect(storageService.abortMultipartUpload).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('findBySlugForOwner', () => {
+    it('should look the video up within the owner channel', async () => {
+      const { service, videoRepository } = await setup();
+      const video = makeVideo();
+      videoRepository.findOneBy.mockResolvedValue(video);
+
+      await expect(
+        service.findBySlugForOwner(USER_ID, video.slug),
+      ).resolves.toBe(video);
+      expect(videoRepository.findOneBy).toHaveBeenCalledWith({
+        slug: video.slug,
+        channel_id: CHANNEL.id,
+      });
+    });
+
+    it('should throw VIDEO_NOT_FOUND for a video of another channel', async () => {
+      const { service, videoRepository } = await setup();
+      videoRepository.findOneBy.mockResolvedValue(null);
+
+      await expect(
+        service.findBySlugForOwner(USER_ID, 'AbCdEfGhIjK'),
+      ).rejects.toBeInstanceOf(VideoNotFoundException);
+    });
+  });
+});

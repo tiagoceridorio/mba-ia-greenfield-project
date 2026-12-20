@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 6/15 completed
+**SIs:** 7/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -76,9 +76,20 @@
   - Fora do escopo: o `npm install` segue reportando vulnerabilidades do `npm audit` (já registrado no SI-03.1).
 
 ### SI-03.6 — Orquestração do upload no VideosService
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 34 passing — `slug.util.spec.ts` 2 + `videos.service.spec.ts` 20 + `videos.service.integration-spec.ts` 6 (Postgres, MinIO e Valkey reais) + `channels.service.integration-spec.ts` 5 (2 novos de `findByUserId`) + `videos.module.spec.ts` 1 (ajustado). Conferido também em 20/12/2026 no container: `npx tsc --noEmit` exit 0; `npx eslint '{src,apps,libs,test}/**/*.ts' --max-warnings 0` sem erros nem avisos; `npx jest --runInBand --forceExit` 32 suítes / 221 testes; depois da execução `valkey-cli --scan --pattern 'streamtube-it-queue-*'` volta vazio.
+- **Observations:**
+  - **Fila:** usa só o `VideoProcessingQueue.enqueue` do SI-03.5 (BullMQ 5.81.6 / `@nestjs/bullmq` 11.0.5). Não foi instalado `ioredis` e a configuração do Jest não mudou.
+  - **Slug (TD-10):** `insertDraft` usa `repository.insert` fora de transação (cada tentativa é um autocommit, então não há transação abortada) e sorteia outro slug só quando o erro é `23505` com `(slug)` no `detail`. Outras violações de unicidade e a 5ª colisão seguida sobem o erro. O helper `isSlugUniqueViolation` repete a interface `PgDriverError` de `channels.service.ts`; extrair um helper comum de erro do Postgres fica como tarefa separada.
+  - **Multipart órfão (não previsto no plano):** se o insert do rascunho falha depois de `createMultipartUpload`, o serviço aborta o multipart e relança o erro do insert. Se o abort também falhar, ele é só registrado em log, para não esconder a causa original; o sweeper (SI-03.11) recolhe o que sobrar.
+  - **Falha de enqueue registrada em log e não propagada** (TD-08). É uma exceção deliberada à regra `nestjs-services.md` ("catch termina em throw"): o vídeo já está gravado como `processando` e o sweeper re-enfileira. O `update` roda em autocommit antes do `enqueue`, e o teste unitário confere a ordem das chamadas.
+  - **Dono:** o serviço resolve o canal com `ChannelsService.findByUserId` e filtra o vídeo por `{ id | slug, channel_id }`. Usuário sem canal ou vídeo de outro canal dão `VIDEO_NOT_FOUND`; só `createDraft` dá `CHANNEL_NOT_FOUND`.
+  - **`expires_in` no `signPart`:** o retorno já traz `{ part_number, url, content_length, expires_in }` no formato do contrato de `POST /videos/:id/part-urls`. Para isso o `VideosService` injeta `storageConfig` (`publicUrlTtlSeconds`), e o `VideosModule` importa `ConfigModule.forFeature(videoConfig)` e `ConfigModule.forFeature(storageConfig)`. O tamanho de parte vem de `videoConfig.partSizeBytes` (`VIDEO_PART_SIZE_BYTES`, 64 MiB).
+  - **Retornos:** `completeUpload` e `findBySlugForOwner` devolvem a entidade `Video`; montar a resposta HTTP fica para o controller (SI-03.7). `VideoNotReadyException` foi criada agora, como pede o plano, mas só é usada no SI-03.12.
+  - **Arquivo a mais:** `src/videos/videos.constants.ts` (`VIDEO_STORAGE_PREFIX`, `originalObjectKey`, `SLUG_MAX_ATTEMPTS`, `VIDEO_FAILURE_REASONS`).
+  - **Integração:** usa o bucket `streamtube-storage-it` com o endpoint público trocado para `http://minio:9000`, porque o teste envia a parte de dentro do container, e um `QUEUE_PREFIX` próprio por execução. O complete real usa um vídeo de 1 MiB, que cabe em uma parte só; o caso de várias partes fica no teste unitário, para não subir 64 MiB. O `afterAll` aborta os multiparts, apaga os objetos e as filas. O caso `UPLOAD_SIZE_MISMATCH` só é coberto no unitário: com as partes já conferidas no `listParts`, o MinIO não tem como chegar a esse estado.
+  - **`videos.module.spec.ts`:** agora também confere que o `VideosService` resolve com `ChannelsModule`, `StorageModule` e `VideoQueueModule`.
+  - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.7 — Endpoints de upload e leitura do vídeo
 - **Status:** pending

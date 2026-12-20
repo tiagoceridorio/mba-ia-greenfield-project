@@ -1,0 +1,338 @@
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
+import { InjectRepository } from '@nestjs/typeorm';
+import { randomUUID } from 'crypto';
+import { QueryFailedError, Repository } from 'typeorm';
+import { ChannelsService } from '../channels/channels.service';
+import storageConfig from '../config/storage.config';
+import videoConfig from '../config/video.config';
+import { StorageService } from '../storage/storage.service';
+import { Video, VideoStatus } from './entities/video.entity';
+import { VideoProcessingQueue } from './queue/video-processing.queue';
+import { generateSlug } from './slug.util';
+import {
+  originalObjectKey,
+  SLUG_MAX_ATTEMPTS,
+  VIDEO_FAILURE_REASONS,
+} from './videos.constants';
+import {
+  ChannelNotFoundException,
+  InvalidPartNumberException,
+  InvalidVideoStateException,
+  UploadIncompleteException,
+  UploadSizeMismatchException,
+  VideoNotFoundException,
+} from './videos.exceptions';
+
+const PG_UNIQUE_VIOLATION = '23505';
+const SLUG_COLUMN = 'slug';
+
+/** Fields of the `pg` driver error read here (`pg` ships no type declarations). */
+interface PgDriverError extends Error {
+  code?: string;
+  detail?: string;
+}
+
+function isSlugUniqueViolation(err: unknown): boolean {
+  if (!(err instanceof QueryFailedError)) return false;
+  const { code, detail } = (err as QueryFailedError<PgDriverError>).driverError;
+  return (
+    code === PG_UNIQUE_VIOLATION &&
+    typeof detail === 'string' &&
+    detail.includes(`(${SLUG_COLUMN})`)
+  );
+}
+
+export interface CreateDraftInput {
+  filename: string;
+  size_bytes: number;
+  mime_type: string;
+}
+
+export interface DraftUpload {
+  id: string;
+  slug: string;
+  status: VideoStatus;
+  part_size: number;
+  part_count: number;
+}
+
+export interface SignedPart {
+  part_number: number;
+  url: string;
+  content_length: number;
+  expires_in: number;
+}
+
+/**
+ * Orchestrates the direct-to-storage upload: the API only opens, signs,
+ * completes and aborts the multipart upload — no video byte goes through it.
+ */
+@Injectable()
+export class VideosService {
+  private readonly logger = new Logger(VideosService.name);
+
+  constructor(
+    @InjectRepository(Video)
+    private readonly videoRepository: Repository<Video>,
+    private readonly channelsService: ChannelsService,
+    private readonly storageService: StorageService,
+    private readonly videoProcessingQueue: VideoProcessingQueue,
+    @Inject(videoConfig.KEY)
+    private readonly config: ConfigType<typeof videoConfig>,
+    @Inject(storageConfig.KEY)
+    private readonly storage: ConfigType<typeof storageConfig>,
+  ) {}
+
+  async createDraft(
+    userId: string,
+    input: CreateDraftInput,
+  ): Promise<DraftUpload> {
+    const channel = await this.channelsService.findByUserId(userId);
+    if (!channel) {
+      throw new ChannelNotFoundException();
+    }
+
+    const id = randomUUID();
+    const originalKey = originalObjectKey(id);
+    const uploadId = await this.storageService.createMultipartUpload(
+      originalKey,
+      input.mime_type,
+    );
+
+    let slug: string;
+    try {
+      slug = await this.insertDraft({
+        id,
+        channel_id: channel.id,
+        status: VideoStatus.RASCUNHO,
+        original_filename: input.filename,
+        declared_size_bytes: input.size_bytes,
+        upload_id: uploadId,
+        original_key: originalKey,
+      });
+    } catch (err) {
+      await this.abortOrphanMultipart(originalKey, uploadId);
+      throw err;
+    }
+
+    return {
+      id,
+      slug,
+      status: VideoStatus.RASCUNHO,
+      part_size: this.config.partSizeBytes,
+      part_count: this.partCount(input.size_bytes),
+    };
+  }
+
+  async signPart(
+    userId: string,
+    id: string,
+    partNumber: number,
+  ): Promise<SignedPart> {
+    const video = await this.findUploadingVideo(userId, id);
+    const partCount = this.partCount(video.declared_size_bytes);
+    if (
+      !Number.isInteger(partNumber) ||
+      partNumber < 1 ||
+      partNumber > partCount
+    ) {
+      throw new InvalidPartNumberException(partCount);
+    }
+
+    const contentLength = this.partSize(video.declared_size_bytes, partNumber);
+    const url = await this.storageService.presignUploadPart(
+      video.original_key,
+      video.upload_id!,
+      partNumber,
+      contentLength,
+    );
+    return {
+      part_number: partNumber,
+      url,
+      content_length: contentLength,
+      expires_in: this.storage.publicUrlTtlSeconds,
+    };
+  }
+
+  async completeUpload(userId: string, id: string): Promise<Video> {
+    const video = await this.findUploadingVideo(userId, id);
+    const uploadId = video.upload_id!;
+
+    const parts = await this.storageService.listParts(
+      video.original_key,
+      uploadId,
+    );
+    if (!this.hasEveryPartWithSignedSize(video.declared_size_bytes, parts)) {
+      throw new UploadIncompleteException();
+    }
+
+    await this.storageService.completeMultipartUpload(
+      video.original_key,
+      uploadId,
+      parts.map(({ partNumber, etag }) => ({ partNumber, etag })),
+    );
+
+    const { contentLength } = await this.storageService.headObject(
+      video.original_key,
+    );
+    if (contentLength !== video.declared_size_bytes) {
+      await this.storageService.deleteObject(video.original_key);
+      await this.videoRepository.update(video.id, {
+        status: VideoStatus.ERRO,
+        failure_reason: VIDEO_FAILURE_REASONS.SIZE_MISMATCH,
+        upload_id: null,
+      });
+      throw new UploadSizeMismatchException();
+    }
+
+    Object.assign(video, {
+      status: VideoStatus.PROCESSANDO,
+      upload_id: null,
+      size_bytes: contentLength,
+      processing_started_at: new Date(),
+    });
+    // Committed (autocommit) before enqueueing: the worker must find the row
+    // already in `processando`.
+    await this.videoRepository.update(video.id, {
+      status: video.status,
+      upload_id: null,
+      size_bytes: video.size_bytes,
+      processing_started_at: video.processing_started_at,
+    });
+
+    await this.enqueueProcessing(video.id);
+    return video;
+  }
+
+  async abortUpload(userId: string, id: string): Promise<void> {
+    const video = await this.findUploadingVideo(userId, id);
+    await this.storageService.abortMultipartUpload(
+      video.original_key,
+      video.upload_id!,
+    );
+    await this.videoRepository.delete(video.id);
+  }
+
+  async findBySlugForOwner(userId: string, slug: string): Promise<Video> {
+    const channel = await this.channelsService.findByUserId(userId);
+    if (!channel) {
+      throw new VideoNotFoundException();
+    }
+    const video = await this.videoRepository.findOneBy({
+      slug,
+      channel_id: channel.id,
+    });
+    if (!video) {
+      throw new VideoNotFoundException();
+    }
+    return video;
+  }
+
+  /** Inserts the draft, drawing a new slug whenever the UNIQUE constraint fires. */
+  private async insertDraft(
+    draft: Omit<Partial<Video>, 'slug'>,
+  ): Promise<string> {
+    for (let attempt = 1; ; attempt++) {
+      const slug = generateSlug();
+      try {
+        await this.videoRepository.insert({ ...draft, slug });
+        return slug;
+      } catch (err) {
+        if (!isSlugUniqueViolation(err) || attempt >= SLUG_MAX_ATTEMPTS) {
+          throw err;
+        }
+        this.logger.warn(`Slug collision on attempt ${attempt}; retrying`);
+      }
+    }
+  }
+
+  /**
+   * The draft row is the only reference to the multipart upload; when it could
+   * not be stored, the upload is aborted so no orphan parts are left behind.
+   * The insert error is the one surfaced to the caller.
+   */
+  private async abortOrphanMultipart(
+    key: string,
+    uploadId: string,
+  ): Promise<void> {
+    try {
+      await this.storageService.abortMultipartUpload(key, uploadId);
+    } catch (abortErr) {
+      this.logger.error(
+        `Could not abort multipart upload ${uploadId} of ${key}`,
+        abortErr instanceof Error ? abortErr.stack : String(abortErr),
+      );
+    }
+  }
+
+  /**
+   * The video is already committed in `processando`; a failed enqueue is left
+   * for the sweeper to re-enqueue (TD-08), so it must not fail the request.
+   */
+  private async enqueueProcessing(videoId: string): Promise<void> {
+    try {
+      await this.videoProcessingQueue.enqueue(videoId);
+    } catch (err) {
+      this.logger.error(
+        `Could not enqueue processing of video ${videoId}; the sweeper will retry`,
+        err instanceof Error ? err.stack : String(err),
+      );
+    }
+  }
+
+  private async findOwnedVideo(userId: string, id: string): Promise<Video> {
+    const channel = await this.channelsService.findByUserId(userId);
+    if (!channel) {
+      throw new VideoNotFoundException();
+    }
+    const video = await this.videoRepository.findOneBy({
+      id,
+      channel_id: channel.id,
+    });
+    if (!video) {
+      throw new VideoNotFoundException();
+    }
+    return video;
+  }
+
+  private async findUploadingVideo(userId: string, id: string): Promise<Video> {
+    const video = await this.findOwnedVideo(userId, id);
+    if (video.status !== VideoStatus.RASCUNHO || !video.upload_id) {
+      throw new InvalidVideoStateException();
+    }
+    return video;
+  }
+
+  private partCount(sizeBytes: number): number {
+    return Math.ceil(sizeBytes / this.config.partSizeBytes);
+  }
+
+  /** Every part is `partSizeBytes` long except the last, which holds the rest. */
+  private partSize(sizeBytes: number, partNumber: number): number {
+    const partCount = this.partCount(sizeBytes);
+    if (partNumber < partCount) {
+      return this.config.partSizeBytes;
+    }
+    return sizeBytes - (partCount - 1) * this.config.partSizeBytes;
+  }
+
+  private hasEveryPartWithSignedSize(
+    sizeBytes: number,
+    parts: { partNumber: number; size: number }[],
+  ): boolean {
+    const partCount = this.partCount(sizeBytes);
+    if (parts.length !== partCount) {
+      return false;
+    }
+    const sizeByNumber = new Map(parts.map((p) => [p.partNumber, p.size]));
+    for (let partNumber = 1; partNumber <= partCount; partNumber++) {
+      if (
+        sizeByNumber.get(partNumber) !== this.partSize(sizeBytes, partNumber)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
