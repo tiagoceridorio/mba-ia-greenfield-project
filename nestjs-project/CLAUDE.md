@@ -26,6 +26,9 @@ Only start the NestJS dev server (`npm run start:dev`) when the user **explicitl
 This project runs inside Docker. Always use the container for development:
 
 ```bash
+# Environment file (first time only) — compose.yaml reads STORAGE_ACCESS_KEY/STORAGE_SECRET_KEY from it
+cp .env.example .env
+
 # Start containers
 docker compose up -d
 
