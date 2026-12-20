@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 2/15 completed
+**SIs:** 3/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -25,9 +25,17 @@
   - Fora do escopo: o `npm install` reporta 106 vulnerabilidades (`npm audit`: 1 low, 77 moderate, 24 high, 4 critical), não avaliadas aqui; fica como tarefa separada de auditoria de dependências.
 
 ### SI-03.2 — Infra: MinIO, Valkey e FFmpeg no ambiente Compose
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** no tests (Infra). Critérios de aceite conferidos em 20/12/2026: `docker compose ps` com `db`, `mailpit`, `minio` (healthy), `valkey` (healthy) e `nestjs-api` em execução; `docker compose exec valkey valkey-cli ping` → `PONG`; `curl -f http://localhost:9000/minio/health/ready` no host → `200`; `ffprobe -version` e `ffmpeg -version` no `nestjs-api` saem com 0 (FFmpeg 5.1.9, Debian 12); a linha `image:` do `minio` contém `@sha256:`.
+- **Observations:**
+  - **Digest do MinIO:** `cgr.dev/chainguard/minio@sha256:d55f7d1f66811a6c43e045dcbda56809e1d7517af3e873db801970799a4a30b1`, informado pelo usuário (imagem já baixada); `docker pull`/`docker inspect` não foram rodados aqui. Versão que subiu: `RELEASE.2026-12-14T00-10-59Z`.
+  - **Credenciais do MinIO sem chaves novas:** em vez de criar `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD` no `.env`, o `compose.yaml` interpola `${STORAGE_ACCESS_KEY:?…}`/`${STORAGE_SECRET_KEY:?…}` — os dois lados ficam sempre iguais e o Compose falha com mensagem clara se faltarem. Por isso `.env.example` e `.env` não ganharam chaves.
+  - **Healthcheck do MinIO:** a imagem não tem `curl`/`wget`; usa `mc ready local` com `MC_HOST_local=http://<STORAGE_ACCESS_KEY>:<STORAGE_SECRET_KEY>@localhost:9000` no environment do serviço. Assim `nestjs-api` depende de `minio` com `service_healthy` (não precisou do fallback `service_started`).
+  - **Volume nomeado:** `minio-data:/data` funcionou com o usuário padrão da imagem (65532), sem erro de permissão; não foi preciso `user:` explícito.
+  - **`.env.example` corrigido:** `MAIL_FROM="StreamTube" <noreply@streamtube.com>` quebrava a leitura do `.env` pelo Compose (`unexpected character`) agora que o `compose.yaml` interpola variáveis; passou a `MAIL_FROM=noreply@streamtube.com`, como já recomenda o `nestjs-project/CLAUDE.md`. O `.env` local já estava assim.
+  - **Portas:** o `compose.yaml` publica as portas padrão (`6379`, `9000`, `9001`). Nesta máquina um override local fora do repositório (via `COMPOSE_FILE`) publica `valkey` em `16379` e `db` em `5434`, porque 6379/5432 do host estão ocupadas por outros projetos.
+  - **Imagem reconstruída:** `docker compose build nestjs-api` + `docker compose up -d` (sem `down`); `db` e `mailpit` não foram recriados.
+  - Fora do escopo: o `nestjs-project/CLAUDE.md` ainda lista só `nestjs-api` e `db` em "Services" e só o `pg_isready` na verificação do ambiente; incluir `minio`, `valkey` e as verificações deles fica para a documentação (SI-03.14).
 
 ### SI-03.3 — StorageService (S3/MinIO) com presigners interno e público
 - **Status:** pending
