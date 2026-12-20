@@ -5,6 +5,9 @@ export function originalObjectKey(videoId: string): string {
   return `${VIDEO_STORAGE_PREFIX}${videoId}/original`;
 }
 
+/** Shape of a video slug: 11 URL-safe characters (see `slug.util.ts`). */
+export const VIDEO_SLUG_PATTERN = /^[A-Za-z0-9_-]{11}$/;
+
 /** Attempts to insert a draft before giving up on slug collisions. */
 export const SLUG_MAX_ATTEMPTS = 5;
 

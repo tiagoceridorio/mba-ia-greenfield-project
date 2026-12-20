@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 7/15 completed
+**SIs:** 8/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -92,9 +92,19 @@
   - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.7 — Endpoints de upload e leitura do vídeo
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** `test/videos.e2e-spec.ts` 7 passing (autorado a partir de `nestjs-project/specs/videos.plan.md`, um `it` por cenário), rodado 2× seguidas com o mesmo resultado e terminando sozinho. Conferido também em 20/12/2026 no container: `videos.module.spec.ts` 1 passing; `npm run test:e2e` 4 suítes / 59 testes; `npx tsc --noEmit` exit 0; `npx eslint` nos arquivos novos/alterados sem erros nem avisos; depois da execução `valkey-cli --scan --pattern 'streamtube-e2e-queue-*'` volta vazio.
+- **Observations:**
+  - **Asserts de `part_size`/`content_length` pela configuração (aviso do `/plan-test-specs`):** o e2e lê `partSizeBytes` do provider `videoConfig.KEY` do app e compara `part_size`, `part_count` (`ceil(10737418240 / partSize)`) e `content_length` da parte 1 com esse valor, nunca com `67108864` fixo. Assim o teste continua verde quando o SI-03.13 definir `VIDEO_PART_SIZE_BYTES=5242880` para os e2e. Por isso o teste também não força `VIDEO_PART_SIZE_BYTES` no default, como o `Setup` do spec sugeria.
+  - **Isolamento do e2e:** antes do compile o teste define `STORAGE_PUBLIC_ENDPOINT=http://minio:9000` (a parte é enviada com `fetch` de dentro do container), `STORAGE_BUCKET=streamtube-videos-e2e` (o bucket de desenvolvimento não é tocado; o bootstrap do `StorageService` cria o bucket) e um `QUEUE_PREFIX` próprio por execução. O `afterAll` aborta os multiparts, apaga os objetos `videos/<id>/original`, faz `obliterate` das duas filas e limpa as tabelas. Esses overrides de env ficam até o SI-03.13 trazer `test/setup-e2e-env.ts`.
+  - **Usuários por teste:** o spec pede `cleanAllTables` no `beforeEach` e usuários criados no `beforeAll`, o que é contraditório (a limpeza apaga os usuários). Os dois usuários (dono e outro) são criados no `beforeEach`, depois da limpeza, pelo fluxo HTTP de registro → confirmação → login (como no `auth.e2e-spec.ts`), com o `ThrottlerStorage` limpo antes.
+  - **Grupo OpenAPI no mesmo app:** o Swagger é montado com `buildSwaggerDocument(app)` (inclui o `ApiErrorEnvelope` em `extraModels`) no mesmo app dos outros cenários, em vez de um segundo bootstrap. O teste confere, em `/api/docs-json` e no `openapi.json` exportado, as cinco operações e que cada status de erro do contrato referencia `#/components/schemas/ApiErrorEnvelope`.
+  - **Validação do `:slug`:** feita por um DTO de parâmetro (`VideoSlugParamDto`, `@Matches(VIDEO_SLUG_PATTERN)`), que cai no `ValidationExceptionFilter` → `400 VALIDATION_ERROR`; `VIDEO_SLUG_PATTERN` foi acrescentado a `videos.constants.ts`. O DTO leva `@ApiProperty` explícito para o parâmetro de rota sair documentado com o `pattern` mesmo sem o plugin do Swagger. `:id` usa `ParseUUIDPipe`, que também cai em `VALIDATION_ERROR`.
+  - **DTOs:** os de requisição (`CreateVideoDto`, `CreatePartUrlDto`) seguem `.claude/rules/nestjs-dtos.md` (só `class-validator` + JSDoc, sem `@ApiProperty`); os de resposta têm `@ApiProperty` em todos os campos. `VideoDto.fromEntity` e `VideoStatusDto.fromEntity` montam a resposta a partir da entidade (`created_at`/`updated_at` em ISO-8601); `createDraft` e `signPart` já devolvem o formato do contrato. Arquivo a mais: `test/types/video-responses.ts`.
+  - **`openapi.json` re-exportado** com `npm run openapi:export`; o diff só acrescenta as rotas e schemas de vídeo (586 linhas, nenhuma removida). Não foi passado pelo Prettier, para não reformatar o arquivo inteiro.
+  - **Docs:** o Context7 serviu `@nestjs/swagger` 11.4.7; o instalado é 11.4.2 (mesma linha). As APIs usadas (`ApiResponse` com `type`, `ApiProperty` com `nullable`/`enum`/`pattern`) existem nas duas.
+  - Fora do escopo: no `openapi.json` exportado os request DTOs aparecem com `"properties": {}` (inclusive os de auth que já existiam), porque o `openapi:export` roda com `ts-node`, onde o plugin do Swagger (`classValidatorShim`) não atua. Com `nest build` o plugin entra; alinhar o export ao plugin (por exemplo exportando a partir do `dist/`) fica como tarefa separada.
+  - **Lista de tarefas:** a lista persistente (`TaskCreate`) também não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.8 — Wrapper tipado de FFmpeg/ffprobe
 - **Status:** pending
