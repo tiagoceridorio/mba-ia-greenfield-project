@@ -100,6 +100,10 @@ Options that violate any of these were excluded up front (e.g., `multer` upload 
 
 **Decision:** B (fixed part size signed into each presigned URL + post-completion check of the real object size and ffprobe)
 
+**Revisions:**
+
+- 2026-12-20 — Revisão do código, mantendo a Option B (não é supersede): o teto de 10GB passa a ser uma constante única (`VIDEO_MAX_SIZE_BYTES` em `src/videos/videos.constants.ts`) usada pelo DTO, pelo CHECK do banco, pela regra das 10000 partes e pelo worker. A variável de ambiente com o mesmo nome saiu da configuração. _Rationale:_ ela era lida e validada, mas não mudava o limite real (DTO e CHECK usavam o valor fixo), e o requisito é exatamente "até 10GB". As rotas de vídeo ganharam limite próprio de 600 requisições por 60 s por rota e cliente (`@Throttle` no `VideosController`): o limite global de 10/min da base bloqueava na 11ª assinatura de parte um upload de 10GB, que precisa de 160.
+
 ---
 
 ## TD-03: Upload Completion Trigger & Orphan Upload Cleanup
@@ -130,6 +134,10 @@ Options that violate any of these were excluded up front (e.g., `multer` upload 
 **Recommendation:** **Option A** — with TD-01 A the API already executes the completion call, so it knows the exact moment the object exists; the sweeper is mandatory anyway because MinIO cannot abort stale multipart uploads by lifecycle rule.
 
 **Decision:** A (client-driven *complete* endpoint + scheduled sweeper for abandoned uploads)
+
+**Revisions:**
+
+- 2026-12-20 — Revisão do código, mantendo a Option A (não é supersede): o *complete* e o cancelamento rodam numa transação com `SELECT … FOR UPDATE` na linha do vídeo (`lock_timeout` de 10 s → `409 UPLOAD_IN_PROGRESS`), e cada chamada ao storage feita sob o lock tem prazo de 30 s (`503 STORAGE_TIMEOUT`). Upload sumido do storage vira `409 UPLOAD_NOT_FOUND`, não 500. Se o upload sumiu mas o objeto existe (o *complete* anterior chegou ao storage e só a resposta se perdeu), o *complete* é recuperado. O cancelamento é idempotente: upload já expirado responde 204 e apaga o rascunho. _Rationale:_ dois *complete* simultâneos, ou *complete* × cancelamento × sweeper, faziam o segundo cair em `NoSuchUpload` e responder 500.
 
 ---
 
@@ -229,6 +237,7 @@ Options that violate any of these were excluded up front (e.g., `multer` upload 
 **Revisions:**
 
 - 2026-12-20 — Fecha a estratégia de I/O dos passos que leem o arquivo inteiro (MD-1), mantendo a Option A (não é supersede): (i) `ffprobe` e a extração da thumbnail leem o objeto direto pela URL pré-assinada GET, por Range, sem baixar o arquivo; (ii) o remux faststart do TD-07 lê a entrada pela URL pré-assinada e grava a saída num arquivo local, no volume nomeado `video-scratch`, exclusivo do worker e montado em `/var/tmp/streamtube` no serviço `video-worker` do `compose.yaml` (`+faststart` exige saída buscável, não aceita pipe); (iii) cada job usa a pasta `<videoId>-<attemptsMade>` dentro do volume e a apaga num `finally`, com sucesso ou falha, e no boot o worker apaga as pastas que sobraram (idempotência do TD-08 em retry); (iv) a concorrência do worker de processamento é 1, então o pior caso de scratch é ~10GB; (v) a rendição sobe para o storage em multipart com `Upload` de `@aws-sdk/lib-storage`. _Rationale:_ a Recommendation deixava a estratégia de arquivo inteiro condicionada ao TD-07; com o TD-07 decidido como remux, o usuário fixou o I/O (entrada por URL pré-assinada, só a saída em disco local), o lugar do scratch e a limpeza.
+- 2026-12-20 — Revisão do código, ajustando o item (iii) da revisão anterior (não é supersede): a pasta de cada execução passa de `<videoId>-<attemptsMade>` para `<videoId>-<processing_token>`, e o `create()` não apaga mais uma pasta existente (colisão falha com `EEXIST`). _Rationale:_ com entrega at-least-once do BullMQ, duas execuções do mesmo vídeo e da mesma tentativa podiam apagar a pasta uma da outra; o token é único por execução (TD-08).
 
 ---
 
@@ -300,6 +309,10 @@ Options that violate any of these were excluded up front (e.g., `multer` upload 
 **Recommendation:** **Option A** — with `jobId = videoId` and an idempotent worker, duplicates are harmless and the sweeper already required by TD-03 closes the dual-write gap; outbox (B) is the upgrade path if lost enqueues show up in practice. (If TD-04 picks a Postgres-backed queue, the gap disappears by sharing the transaction.)
 
 **Decision:** A (enqueue after commit, `jobId=videoId`, retries with exponential backoff, idempotent worker; the TD-03 sweeper re-enqueues stuck videos)
+
+**Revisions:**
+
+- 2026-12-20 — Revisão do código, mantendo a Option A (não é supersede): o worker deixa de ser idempotente só por chave determinística e passa a ter **posse da execução**. Cada execução reivindica o vídeo com `UPDATE … SET processing_token = <uuid>, processing_started_at = now() WHERE status = 'processando' RETURNING` (coluna nova pela migration `AddVideoProcessingToken`), e só o dono do token marca `pronto` ou `erro`. O prazo do job (2 h) cobre todo o processamento: o `AbortSignal` vai a todas as chamadas do storage, o consumer faz `Promise.race` com o prazo, e o `UPDATE` para `pronto` exige `processing_started_at + prazo > clock_timestamp()`, decidido pelo relógio do banco. _Rationale:_ BullMQ é at-least-once (lock perdido, job *stalled*, dois workers), e o timer só abortava parte das chamadas; um vídeo podia ficar `pronto` depois do prazo ou ser finalizado por duas execuções.
 
 ---
 
