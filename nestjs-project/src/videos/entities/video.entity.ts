@@ -113,6 +113,13 @@ export class Video {
   @Column({ type: 'timestamptz', nullable: true })
   processing_started_at: Date | null;
 
+  /**
+   * Owner of the current processing run: each run claims the video with a new
+   * UUID and only the holder may set `pronto`/`erro` (BullMQ is at-least-once).
+   */
+  @Column({ type: 'uuid', nullable: true, select: false })
+  processing_token: string | null;
+
   @CreateDateColumn({ type: 'timestamptz' })
   created_at: Date;
 

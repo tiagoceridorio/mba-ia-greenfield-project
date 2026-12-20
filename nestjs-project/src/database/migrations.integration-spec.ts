@@ -7,6 +7,7 @@ import { Video } from '../videos/entities/video.entity';
 import { CreateUsersAndChannels1775687773260 } from './migrations/1775687773260-CreateUsersAndChannels';
 import { CreateAuthTokens1777579850478 } from './migrations/1777579850478-CreateAuthTokens';
 import { CreateVideos1797797175786 } from './migrations/1797797175786-CreateVideos';
+import { AddVideoProcessingToken1797802495294 } from './migrations/1797802495294-AddVideoProcessingToken';
 import { createTestDataSource } from '../test/create-test-data-source';
 
 const MANAGED_TABLES = [
@@ -29,6 +30,7 @@ describe('Database migrations (integration)', () => {
           CreateUsersAndChannels1775687773260,
           CreateAuthTokens1777579850478,
           CreateVideos1797797175786,
+          AddVideoProcessingToken1797802495294,
         ],
       },
     );
@@ -54,7 +56,7 @@ describe('Database migrations (integration)', () => {
   });
 
   afterAll(async () => {
-    // The second test undoes the last migration, leaving `videos` missing.
+    // The last tests undo the video migrations, leaving `videos` missing.
     // Re-apply so the shared DB is fully migrated when subsequent suites run.
     await dataSource.runMigrations();
     await dataSource.destroy();
@@ -63,7 +65,7 @@ describe('Database migrations (integration)', () => {
   it('should apply all migrations and create all five tables', async () => {
     const ranMigrations = await dataSource.runMigrations();
 
-    expect(ranMigrations).toHaveLength(3);
+    expect(ranMigrations).toHaveLength(4);
 
     const result = await dataSource.query<{ table_name: string }[]>(
       `SELECT table_name FROM information_schema.tables
@@ -82,7 +84,35 @@ describe('Database migrations (integration)', () => {
     ]);
   });
 
-  it('should revert the last migration and remove the videos table and its enum type', async () => {
+  it('should add videos.processing_token as a nullable uuid', async () => {
+    const columns = await dataSource.query<
+      { data_type: string; is_nullable: string }[]
+    >(
+      `SELECT data_type, is_nullable FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'videos'
+         AND column_name = 'processing_token'`,
+    );
+
+    expect(columns).toEqual([{ data_type: 'uuid', is_nullable: 'YES' }]);
+  });
+
+  it('should revert AddVideoProcessingToken by dropping only the column', async () => {
+    await dataSource.undoLastMigration();
+
+    const columns = await dataSource.query<{ column_name: string }[]>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'videos'
+         AND column_name = 'processing_token'`,
+    );
+    expect(columns).toHaveLength(0);
+    const videosTable = await dataSource.query<{ table_name: string }[]>(
+      `SELECT table_name FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_name = 'videos'`,
+    );
+    expect(videosTable).toHaveLength(1);
+  });
+
+  it('should then revert CreateVideos and remove the videos table and its enum type', async () => {
     await dataSource.undoLastMigration();
 
     const videosTable = await dataSource.query<{ table_name: string }[]>(

@@ -31,6 +31,11 @@ function isFailureReason(value: string): value is VideoProcessingFailureReason {
 @Processor(VIDEO_PROCESSING_QUEUE, { concurrency: 1, autorun: false })
 export class VideoProcessingConsumer extends WorkerHost {
   private readonly logger = new Logger(VideoProcessingConsumer.name);
+  /**
+   * Token of the run this worker claimed, per video (`jobId = videoId`), kept
+   * from the claim until the run succeeds or `onFailed` consumes it.
+   */
+  private readonly claimedTokens = new Map<string, string>();
 
   constructor(
     private readonly processing: VideoProcessingService,
@@ -49,21 +54,36 @@ export class VideoProcessingConsumer extends WorkerHost {
   }
 
   /**
-   * BullMQ has no job timeout: the abort signal reaches ffmpeg and the S3
-   * upload, and a timed-out or unprocessable video is not retried (TD-04/TD-08).
+   * BullMQ has no job timeout (TD-04/TD-08). At the deadline the abort signal
+   * cancels ffmpeg and every storage call, and the run races the deadline
+   * itself: the job rejects with `UnrecoverableError(PROCESSING_TIMEOUT)` even
+   * if a call ignores the signal (a hung DB query, for instance). A late run
+   * left behind cannot set `pronto`: the service checks the signal before it,
+   * and `onFailed` takes the ownership away by marking `erro`.
    */
   async process(job: Job<ProcessVideoJobData>): Promise<void> {
     const controller = new AbortController();
+    const deadline = new Promise<never>((_resolve, reject) => {
+      controller.signal.addEventListener(
+        'abort',
+        () =>
+          reject(
+            new UnrecoverableError(
+              VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+            ),
+          ),
+        { once: true },
+      );
+    });
     const timer = setTimeout(
       () => controller.abort(),
       this.config.processingTimeoutMs,
     );
     try {
-      await this.processing.process(
-        job.data.videoId,
-        job.attemptsMade,
-        controller.signal,
-      );
+      await Promise.race([
+        this.run(job.data.videoId, controller.signal),
+        deadline,
+      ]);
     } catch (error) {
       if (controller.signal.aborted) {
         throw new UnrecoverableError(
@@ -81,7 +101,10 @@ export class VideoProcessingConsumer extends WorkerHost {
 
   /**
    * Emitted on every failed attempt. Only the final one (unrecoverable error
-   * or last attempt) moves the video to `erro` (TD-08/TD-09).
+   * or last attempt) moves the video to `erro` (TD-08/TD-09), and only with
+   * the token this worker claimed for it: a run that lost ownership, or a
+   * failure without a claim here (the claim itself failed or hung), leaves
+   * the status to the current owner or to the sweeper.
    */
   @OnWorkerEvent('failed')
   async onFailed(
@@ -89,21 +112,35 @@ export class VideoProcessingConsumer extends WorkerHost {
     error: Error,
   ): Promise<void> {
     if (!job) return;
+    const { videoId } = job.data;
+    const token = this.claimedTokens.get(videoId);
+    this.claimedTokens.delete(videoId);
     const reason = this.finalFailureReason(job, error);
     if (!reason) {
       this.logger.warn(
-        `video ${job.data.videoId}: attempt ${job.attemptsMade} failed (${error.message}); will retry`,
+        `video ${videoId}: attempt ${job.attemptsMade} failed (${error.message}); will retry`,
       );
       return;
     }
-    this.logger.warn(`video ${job.data.videoId}: marked as erro (${reason})`);
+    if (!token) {
+      this.logger.warn(
+        `video ${videoId}: failed (${reason}) without a claim by this worker; status left to its owner or the sweeper`,
+      );
+      return;
+    }
     try {
-      await this.processing.markFailed(job.data.videoId, reason);
+      if (await this.processing.markFailed(videoId, token, reason)) {
+        this.logger.warn(`video ${videoId}: marked as erro (${reason})`);
+      } else {
+        this.logger.warn(
+          `video ${videoId}: not marked as erro (${reason}); the run lost ownership`,
+        );
+      }
     } catch (markError) {
       // Event handler: rethrowing would only become an unhandled rejection.
       // The video stays in `processando` and the sweeper re-enqueues it.
       this.logger.error(
-        `could not mark video ${job.data.videoId} as failed (${reason})`,
+        `could not mark video ${videoId} as failed (${reason})`,
         markError instanceof Error ? markError.stack : String(markError),
       );
     }
@@ -152,6 +189,32 @@ export class VideoProcessingConsumer extends WorkerHost {
       return VIDEO_PROCESSING_FAILURE_REASONS.RETRIES_EXHAUSTED;
     }
     return null;
+  }
+
+  /**
+   * Claims the video and processes it. The token stays in `claimedTokens`
+   * when the run fails, for `onFailed`; a success removes it (only if it is
+   * still this run's token, since a newer run may have replaced it).
+   */
+  private async run(videoId: string, signal: AbortSignal): Promise<void> {
+    const claim = await this.processing.claim(videoId);
+    if (!claim) {
+      this.logger.log(`video ${videoId}: not in processando; nothing to do`);
+      return;
+    }
+    // The deadline already rejected the job: no run, no token to leave behind.
+    // The video stays in `processando` and the sweeper re-enqueues it.
+    if (signal.aborted) return;
+    this.claimedTokens.set(videoId, claim.token);
+    const owned = await this.processing.process(claim, signal);
+    if (this.claimedTokens.get(videoId) === claim.token) {
+      this.claimedTokens.delete(videoId);
+    }
+    if (!owned) {
+      this.logger.warn(
+        `video ${videoId}: another run took over; this one finished without changing the status`,
+      );
+    }
   }
 
   private async runWorker(): Promise<void> {

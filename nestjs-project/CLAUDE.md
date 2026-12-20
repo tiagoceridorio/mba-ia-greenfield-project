@@ -242,6 +242,13 @@ docker compose exec nestjs-api npm run test:e2e -- videos-upload-flow        # o
 - `video <id>: processing started (attempt N)` / `video <id>: processing finished` — one job
 - `video <id>: attempt N failed (<message>); will retry` — transient failure, will retry
 - `video <id>: marked as erro (<REASON>)` — final failure, `failure_reason` recorded
+- `video <id>: not in processando; nothing to do` — a delivery found the video already finished (or gone)
+- `video <id>: run <token> lost ownership; pronto not written` / `…another run took over…` / `…not marked as erro (<REASON>); the run lost ownership` — a duplicate delivery lost to a newer run of the same video, which owns the status
+- `video <id>: failed (<REASON>) without a claim by this worker; …` — the run timed out before claiming (e.g. DB hung); the video stays `processando` and the sweeper re-enqueues it
+
+**Run ownership** (BullMQ is at-least-once: lost lock, stalled job, two workers): each run first claims the video — `UPDATE videos SET processing_token = <new uuid>, processing_started_at = now() WHERE id = :id AND status = 'processando' RETURNING` — and `pronto` / `erro` are only written `WHERE processing_token = :token AND status = 'processando'`. The latest claimer wins; an outdated run logs and leaves the row alone. Scratch dir is `<VIDEO_SCRATCH_DIR>/<videoId>-<token>`. Playback/thumbnail keep deterministic keys (same original → same content) and only become visible through the conditional `pronto`.
+
+**Deadline** (`VIDEO_PROCESSING_TIMEOUT_MS`): the abort signal reaches ffmpeg and every storage call of the run (`headObject`, `uploadFile`, `putObject`); the service re-checks it before `pronto`; the consumer races the run against the deadline, so the job fails with `UnrecoverableError(PROCESSING_TIMEOUT)` even if a call ignores the signal.
 - `sweep done: N multipart upload(s) aborted, N draft(s) removed, N video(s) re-enqueued` — sweeper run
 
 ## Architecture

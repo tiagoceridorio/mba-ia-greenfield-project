@@ -40,6 +40,8 @@ const ALL_ENTITIES = [User, Channel, RefreshToken, VerificationToken, Video];
 const MINIO_ENDPOINT = 'http://minio:9000';
 const WAIT_TIMEOUT_MS = 20000;
 const POLL_INTERVAL_MS = 100;
+const DEFAULT_TIMEOUT_MS = 7200000;
+const SHORT_TIMEOUT_MS = 1500;
 
 const TEST_STORAGE_CONFIG: ConfigType<typeof storageConfig> = {
   internalEndpoint: MINIO_ENDPOINT,
@@ -87,6 +89,7 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
   let dataSource: DataSource;
   let videoRepository: Repository<Video>;
   let scratchRoot: string;
+  let testVideoConfig: ConfigType<typeof videoConfig>;
   const createdVideoIds: string[] = [];
 
   async function createProcessingVideo(original: Buffer): Promise<Video> {
@@ -117,6 +120,14 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
 
   beforeAll(async () => {
     scratchRoot = await mkdtemp(join(tmpdir(), 'consumer-it-'));
+    // Mutable: the consumer reads the timeout when each job starts.
+    testVideoConfig = {
+      scratchDir: scratchRoot,
+      processingTimeoutMs: DEFAULT_TIMEOUT_MS,
+      processingAttempts: 3,
+      // VideoProcessingModule registers the sweeper scheduler on init.
+      sweepIntervalMs: 900000,
+    } as ConfigType<typeof videoConfig>;
 
     module = await Test.createTestingModule({
       imports: [
@@ -133,13 +144,7 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
       .overrideProvider(storageConfig.KEY)
       .useValue(TEST_STORAGE_CONFIG)
       .overrideProvider(videoConfig.KEY)
-      .useValue({
-        scratchDir: scratchRoot,
-        processingTimeoutMs: 7200000,
-        processingAttempts: 3,
-        // VideoProcessingModule registers the sweeper scheduler on init.
-        sweepIntervalMs: 900000,
-      } as ConfigType<typeof videoConfig>)
+      .useValue(testVideoConfig)
       .compile();
     await module.init();
 
@@ -156,6 +161,11 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
 
   beforeEach(async () => {
     await cleanAllTables(dataSource);
+  });
+
+  afterEach(() => {
+    testVideoConfig.processingTimeoutMs = DEFAULT_TIMEOUT_MS;
+    jest.restoreAllMocks();
   });
 
   afterAll(async () => {
@@ -203,6 +213,42 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
     expect(failedVideo.status).toBe(VideoStatus.ERRO);
     expect(failedVideo.failure_reason).toBe(
       VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+    );
+  });
+
+  it('should fail with PROCESSING_TIMEOUT and mark erro when a storage call hangs and ignores the signal', async () => {
+    const video = await createProcessingVideo(
+      Buffer.from('original under processing'),
+    );
+    testVideoConfig.processingTimeoutMs = SHORT_TIMEOUT_MS;
+    // The storage never answers and does not honour the abort signal.
+    jest
+      .spyOn(storage, 'headObject')
+      .mockReturnValue(new Promise(() => undefined));
+
+    await producer.enqueue(video.id);
+
+    const failedJob = await waitFor(
+      'the job to reach failed',
+      async () => {
+        const job = await queue.getJob(video.id);
+        return { job, state: await job?.getState() };
+      },
+      ({ state }) => state === 'failed',
+    );
+    expect(failedJob.job!.attemptsMade).toBe(1);
+    expect(failedJob.job!.failedReason).toBe(
+      VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+    );
+
+    const failedVideo = await waitFor(
+      'the video to reach erro',
+      () => videoRepository.findOneByOrFail({ id: video.id }),
+      (row) => row.status !== VideoStatus.PROCESSANDO,
+    );
+    expect(failedVideo.status).toBe(VideoStatus.ERRO);
+    expect(failedVideo.failure_reason).toBe(
+      VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
     );
   });
 });

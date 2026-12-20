@@ -49,12 +49,13 @@ describe('ScratchDirectory (integration — filesystem)', () => {
   });
 
   describe('create', () => {
-    it('should create <root>/<videoId>-<attemptsMade>', async () => {
+    it('should create an empty <root>/<videoId>-<processingToken>', async () => {
       const videoId = randomUUID();
+      const token = randomUUID();
 
-      const path = await scratch.create(videoId, 2);
+      const path = await scratch.create(videoId, token);
 
-      expect(path).toBe(join(root, `${videoId}-2`));
+      expect(path).toBe(join(root, `${videoId}-${token}`));
       expect(await readdir(path)).toEqual([]);
     });
 
@@ -62,37 +63,39 @@ describe('ScratchDirectory (integration — filesystem)', () => {
       const nestedRoot = join(root, 'not', 'there');
       await compileWithRoot(nestedRoot);
 
-      const path = await scratch.create(randomUUID(), 0);
+      const path = await scratch.create(randomUUID(), randomUUID());
 
       expect(await exists(path)).toBe(true);
     });
 
-    it('should start empty even if a previous run of the same attempt left files', async () => {
+    it('should keep two runs of the same video apart, without touching the other run', async () => {
       const videoId = randomUUID();
-      const stale = await scratch.create(videoId, 1);
-      await writeFile(join(stale, 'playback.mp4'), 'partial');
+      const first = await scratch.create(videoId, randomUUID());
+      await writeFile(join(first, 'playback.mp4'), 'in progress');
 
-      const path = await scratch.create(videoId, 1);
+      const second = await scratch.create(videoId, randomUUID());
 
-      expect(path).toBe(stale);
-      expect(await readdir(path)).toEqual([]);
+      expect(second).not.toBe(first);
+      expect(await readdir(first)).toEqual(['playback.mp4']);
+      expect(await readdir(second)).toEqual([]);
     });
 
-    it('should keep attempts of the same video apart', async () => {
+    it('should fail with EEXIST instead of reusing a directory with the same token', async () => {
       const videoId = randomUUID();
+      const token = randomUUID();
+      const existing = await scratch.create(videoId, token);
+      await writeFile(join(existing, 'playback.mp4'), 'in progress');
 
-      const first = await scratch.create(videoId, 1);
-      const second = await scratch.create(videoId, 2);
-
-      expect(first).not.toBe(second);
-      expect(await exists(first)).toBe(true);
-      expect(await exists(second)).toBe(true);
+      await expect(scratch.create(videoId, token)).rejects.toMatchObject({
+        code: 'EEXIST',
+      });
+      expect(await readdir(existing)).toEqual(['playback.mp4']);
     });
   });
 
   describe('remove', () => {
     it('should delete the directory with its contents', async () => {
-      const path = await scratch.create(randomUUID(), 1);
+      const path = await scratch.create(randomUUID(), randomUUID());
       await mkdir(join(path, 'nested'));
       await writeFile(join(path, 'nested', 'thumbnail.jpg'), 'jpeg');
 
@@ -110,8 +113,8 @@ describe('ScratchDirectory (integration — filesystem)', () => {
 
   describe('removeAll', () => {
     it('should empty the root and keep the root itself', async () => {
-      const a = await scratch.create(randomUUID(), 1);
-      await scratch.create(randomUUID(), 3);
+      const a = await scratch.create(randomUUID(), randomUUID());
+      await scratch.create(randomUUID(), randomUUID());
       await writeFile(join(a, 'playback.mp4'), 'partial');
       await writeFile(join(root, 'stray-file'), 'x');
 

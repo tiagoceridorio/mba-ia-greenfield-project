@@ -4,7 +4,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { execFile } from 'child_process';
 import { randomBytes, randomUUID } from 'crypto';
-import { access, mkdtemp, readFile, rm } from 'fs/promises';
+import { access, mkdtemp, readdir, readFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Queue } from 'bullmq';
@@ -34,9 +34,14 @@ import {
   playbackObjectKey,
   thumbnailObjectKey,
 } from '../videos/videos.constants';
+import { FfmpegService } from '../ffmpeg/ffmpeg.service';
+import { VIDEO_PROCESSING_FAILURE_REASONS } from './video-processing.constants';
 import { VideoProcessingFailure } from './video-processing.failure';
 import { VideoProcessingModule } from './video-processing.module';
-import { VideoProcessingService } from './video-processing.service';
+import {
+  type ProcessingClaim,
+  VideoProcessingService,
+} from './video-processing.service';
 
 jest.setTimeout(60000);
 
@@ -44,7 +49,6 @@ const execFileAsync = promisify(execFile);
 
 const ALL_ENTITIES = [User, Channel, RefreshToken, VerificationToken, Video];
 const MINIO_ENDPOINT = 'http://minio:9000';
-const ATTEMPTS_MADE = 1;
 
 const TEST_STORAGE_CONFIG: ConfigType<typeof storageConfig> = {
   internalEndpoint: MINIO_ENDPOINT,
@@ -192,8 +196,36 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
     }
   }
 
-  function scratchPathOf(videoId: string): string {
-    return join(scratchRoot, `${videoId}-${ATTEMPTS_MADE}`);
+  /** Scratch directories of the video still on disk (any run). */
+  async function scratchDirsOf(videoId: string): Promise<string[]> {
+    if (!(await pathExists(scratchRoot))) return [];
+    return (await readdir(scratchRoot)).filter((entry) =>
+      entry.startsWith(`${videoId}-`),
+    );
+  }
+
+  /** The column is `select: false`. */
+  async function ownershipOf(videoId: string): Promise<{
+    status: VideoStatus;
+    processing_token: string | null;
+    processing_started_at: Date | null;
+  }> {
+    return videoRepository.findOneOrFail({
+      where: { id: videoId },
+      select: {
+        id: true,
+        status: true,
+        processing_token: true,
+        processing_started_at: true,
+      },
+    });
+  }
+
+  /** What the consumer does for one delivery of the job. */
+  async function claimAndProcess(videoId: string): Promise<boolean | null> {
+    const claim = await service.claim(videoId);
+    if (!claim) return null;
+    return service.process(claim, new AbortController().signal);
   }
 
   beforeAll(async () => {
@@ -233,6 +265,10 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
     await cleanAllTables(dataSource);
   });
 
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   afterAll(async () => {
     for (const id of createdVideoIds) {
       await storage.deleteObject(originalObjectKey(id));
@@ -256,11 +292,7 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
       'video/mp4',
     );
 
-    await service.process(
-      video.id,
-      ATTEMPTS_MADE,
-      new AbortController().signal,
-    );
+    await expect(claimAndProcess(video.id)).resolves.toBe(true);
 
     const saved = await videoRepository.findOneByOrFail({ id: video.id });
     expect(saved).toMatchObject({
@@ -287,7 +319,8 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
     expect(thumbnail.contentType).toBe('image/jpeg');
     expect(thumbnail.contentLength).toBeGreaterThan(0);
 
-    expect(await pathExists(scratchPathOf(video.id))).toBe(false);
+    expect(await scratchDirsOf(video.id)).toEqual([]);
+    expect((await ownershipOf(video.id)).processing_token).toBeNull();
   });
 
   it('should serve a VP9/Opus WebM as is: pronto, playback_compatible false, thumbnail only', async () => {
@@ -297,11 +330,7 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
       'video/webm',
     );
 
-    await service.process(
-      video.id,
-      ATTEMPTS_MADE,
-      new AbortController().signal,
-    );
+    await expect(claimAndProcess(video.id)).resolves.toBe(true);
 
     const saved = await videoRepository.findOneByOrFail({ id: video.id });
     expect(saved).toMatchObject({
@@ -317,7 +346,7 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
     });
     expect(await objectExists(thumbnailObjectKey(video.id))).toBe(true);
     expect(await objectExists(playbackObjectKey(video.id))).toBe(false);
-    expect(await pathExists(scratchPathOf(video.id))).toBe(false);
+    expect(await scratchDirsOf(video.id)).toEqual([]);
   });
 
   it('should reject a non-video object with PROBE_FAILED and leave the status alone', async () => {
@@ -327,11 +356,7 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
       'video/mp4',
     );
 
-    const result = service.process(
-      video.id,
-      ATTEMPTS_MADE,
-      new AbortController().signal,
-    );
+    const result = claimAndProcess(video.id);
 
     await expect(result).rejects.toBeInstanceOf(VideoProcessingFailure);
     await expect(result).rejects.toMatchObject({ reason: 'PROBE_FAILED' });
@@ -339,26 +364,228 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
     expect(saved.status).toBe(VideoStatus.PROCESSANDO);
     expect(saved.failure_reason).toBeNull();
     expect(await objectExists(thumbnailObjectKey(video.id))).toBe(false);
-    expect(await pathExists(scratchPathOf(video.id))).toBe(false);
+    expect(await scratchDirsOf(video.id)).toEqual([]);
   });
 
   it.each([VideoStatus.PRONTO, VideoStatus.RASCUNHO])(
-    'should leave a video in %s untouched, in the database and in the bucket',
+    'should not claim a video in %s and leave it untouched, in the database and in the bucket',
     async (status) => {
       const video = await createVideo(status, h264Fixture, 'video/mp4');
-      const before = await videoRepository.findOneByOrFail({ id: video.id });
+      const before = await ownershipOf(video.id);
 
-      await service.process(
-        video.id,
-        ATTEMPTS_MADE,
-        new AbortController().signal,
-      );
+      await expect(service.claim(video.id)).resolves.toBeNull();
 
-      const after = await videoRepository.findOneByOrFail({ id: video.id });
-      expect(after).toEqual(before);
+      expect(await ownershipOf(video.id)).toEqual(before);
       expect(await objectExists(playbackObjectKey(video.id))).toBe(false);
       expect(await objectExists(thumbnailObjectKey(video.id))).toBe(false);
-      expect(await pathExists(scratchPathOf(video.id))).toBe(false);
+      expect(await scratchDirsOf(video.id)).toEqual([]);
     },
   );
+
+  it('should not claim a video that no longer exists', async () => {
+    await expect(service.claim(randomUUID())).resolves.toBeNull();
+  });
+
+  describe('ownership (at-least-once delivery)', () => {
+    it('should claim with a fresh token, restart processing_started_at and hand ownership to the latest claimer', async () => {
+      const video = await createVideo(
+        VideoStatus.PROCESSANDO,
+        h264Fixture,
+        'video/mp4',
+      );
+      const stale = new Date(Date.now() - 60 * 60 * 1000);
+      await videoRepository.update(video.id, { processing_started_at: stale });
+
+      const first = await service.claim(video.id);
+      const afterFirst = await ownershipOf(video.id);
+      const second = await service.claim(video.id);
+      const afterSecond = await ownershipOf(video.id);
+
+      expect(first).toMatchObject({
+        videoId: video.id,
+        originalKey: originalObjectKey(video.id),
+      });
+      expect(second!.token).not.toBe(first!.token);
+      expect(afterFirst.processing_token).toBe(first!.token);
+      expect(afterFirst.processing_started_at!.getTime()).toBeGreaterThan(
+        stale.getTime(),
+      );
+      expect(afterSecond.processing_token).toBe(second!.token);
+      expect(afterSecond.status).toBe(VideoStatus.PROCESSANDO);
+    });
+
+    it('should let only the owner win when two runs of the same video process at the same time', async () => {
+      const video = await createVideo(
+        VideoStatus.PROCESSANDO,
+        h264Fixture,
+        'video/mp4',
+      );
+      const signal = new AbortController().signal;
+      const first = await service.claim(video.id);
+      const second = await service.claim(video.id);
+
+      const outcomes = await Promise.all([
+        service.process(first!, signal),
+        service.process(second!, signal),
+      ]);
+
+      expect(outcomes).toEqual([false, true]);
+      const saved = await videoRepository.findOneByOrFail({ id: video.id });
+      expect(saved).toMatchObject({
+        status: VideoStatus.PRONTO,
+        failure_reason: null,
+        playback_key: playbackObjectKey(video.id),
+        thumbnail_key: thumbnailObjectKey(video.id),
+      });
+      expect((await ownershipOf(video.id)).processing_token).toBeNull();
+      expect(await objectExists(playbackObjectKey(video.id))).toBe(true);
+      expect(await objectExists(thumbnailObjectKey(video.id))).toBe(true);
+      expect(await scratchDirsOf(video.id)).toEqual([]);
+      // The loser can no longer turn the winner's pronto into erro.
+      await expect(
+        service.markFailed(
+          video.id,
+          first!.token,
+          VIDEO_PROCESSING_FAILURE_REASONS.RETRIES_EXHAUSTED,
+        ),
+      ).resolves.toBe(false);
+      expect(
+        (await videoRepository.findOneByOrFail({ id: video.id })).status,
+      ).toBe(VideoStatus.PRONTO);
+    });
+
+    it('should end with exactly one winner when two deliveries claim and process concurrently', async () => {
+      const video = await createVideo(
+        VideoStatus.PROCESSANDO,
+        h264Fixture,
+        'video/mp4',
+      );
+
+      const outcomes = await Promise.all([
+        claimAndProcess(video.id),
+        claimAndProcess(video.id),
+      ]);
+
+      expect(outcomes.filter((won) => won === true)).toHaveLength(1);
+      expect(
+        (await videoRepository.findOneByOrFail({ id: video.id })).status,
+      ).toBe(VideoStatus.PRONTO);
+      expect(await scratchDirsOf(video.id)).toEqual([]);
+    });
+
+    it('should neither mark pronto nor erro from a run whose ownership was taken mid-flight', async () => {
+      const video = await createVideo(
+        VideoStatus.PROCESSANDO,
+        h264Fixture,
+        'video/mp4',
+      );
+      const ffmpeg = module.get(FfmpegService);
+      let takeover: ProcessingClaim | null = null;
+      jest
+        .spyOn(ffmpeg, 'extractThumbnail')
+        .mockImplementationOnce(
+          async (...args: Parameters<FfmpegService['extractThumbnail']>) => {
+            // A second delivery claims the video while this run is working.
+            takeover = await service.claim(video.id);
+            // Past the `Once`, the spy falls through to the real method.
+            return ffmpeg.extractThumbnail(...args);
+          },
+        );
+      const outdated = await service.claim(video.id);
+
+      await expect(
+        service.process(outdated!, new AbortController().signal),
+      ).resolves.toBe(false);
+      await expect(
+        service.markFailed(
+          video.id,
+          outdated!.token,
+          VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+        ),
+      ).resolves.toBe(false);
+
+      const untouched = await ownershipOf(video.id);
+      expect(untouched.status).toBe(VideoStatus.PROCESSANDO);
+      expect(untouched.processing_token).toBe(takeover!.token);
+      expect(
+        (await videoRepository.findOneByOrFail({ id: video.id }))
+          .failure_reason,
+      ).toBeNull();
+
+      // The current owner still finishes the job.
+      await expect(
+        service.process(takeover!, new AbortController().signal),
+      ).resolves.toBe(true);
+      expect(
+        (await videoRepository.findOneByOrFail({ id: video.id })).status,
+      ).toBe(VideoStatus.PRONTO);
+    });
+
+    it('should mark erro with the owning token', async () => {
+      const video = await createVideo(
+        VideoStatus.PROCESSANDO,
+        h264Fixture,
+        'video/mp4',
+      );
+      const claim = await service.claim(video.id);
+
+      await expect(
+        service.markFailed(
+          video.id,
+          claim!.token,
+          VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+        ),
+      ).resolves.toBe(true);
+
+      const saved = await videoRepository.findOneByOrFail({ id: video.id });
+      expect(saved.status).toBe(VideoStatus.ERRO);
+      expect(saved.failure_reason).toBe(
+        VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+      );
+      expect((await ownershipOf(video.id)).processing_token).toBeNull();
+    });
+  });
+
+  describe('deadline', () => {
+    it('should cancel the thumbnail upload and leave the status alone when the deadline passes mid-run', async () => {
+      const video = await createVideo(
+        VideoStatus.PROCESSANDO,
+        h264Fixture,
+        'video/mp4',
+      );
+      const controller = new AbortController();
+      const ffmpeg = module.get(FfmpegService);
+      jest
+        .spyOn(ffmpeg, 'extractThumbnail')
+        .mockImplementationOnce(
+          async (
+            ...[url, offset, output]: Parameters<
+              FfmpegService['extractThumbnail']
+            >
+          ) => {
+            // Runs unaware of the signal (past the `Once`, the spy falls
+            // through to the real method), then the deadline passes.
+            await ffmpeg.extractThumbnail(
+              url,
+              offset,
+              output,
+              new AbortController().signal,
+            );
+            controller.abort();
+          },
+        );
+      const claim = await service.claim(video.id);
+
+      // The consumer turns any failure after the deadline into PROCESSING_TIMEOUT.
+      await expect(
+        service.process(claim!, controller.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+
+      expect(await objectExists(thumbnailObjectKey(video.id))).toBe(false);
+      expect(
+        (await videoRepository.findOneByOrFail({ id: video.id })).status,
+      ).toBe(VideoStatus.PROCESSANDO);
+      expect(await scratchDirsOf(video.id)).toEqual([]);
+    });
+  });
 });

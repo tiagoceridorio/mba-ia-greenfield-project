@@ -5,8 +5,10 @@ import { join } from 'path';
 import videoConfig from '../config/video.config';
 
 /**
- * Local working directories of the worker, one per job attempt:
- * `<VIDEO_SCRATCH_DIR>/<videoId>-<attemptsMade>` (phase-03-videos/TD-06).
+ * Local working directories of the worker, one per processing run:
+ * `<VIDEO_SCRATCH_DIR>/<videoId>-<processingToken>` (phase-03-videos/TD-06,
+ * review fix "execução sem dono"). The token is a fresh UUID per run, so two
+ * runs of the same video (BullMQ is at-least-once) never share a directory.
  */
 @Injectable()
 export class ScratchDirectory {
@@ -15,11 +17,14 @@ export class ScratchDirectory {
     private readonly config: ConfigType<typeof videoConfig>,
   ) {}
 
-  /** Starts empty even if a crashed attempt with the same number left files. */
-  async create(videoId: string, attemptsMade: number): Promise<string> {
-    const path = join(this.config.scratchDir, `${videoId}-${attemptsMade}`);
-    await rm(path, { recursive: true, force: true });
-    await mkdir(path, { recursive: true });
+  /**
+   * Never deletes anything: the leaf `mkdir` is not recursive, so a name
+   * collision fails with `EEXIST` instead of taking over another run's files.
+   */
+  async create(videoId: string, processingToken: string): Promise<string> {
+    const path = join(this.config.scratchDir, `${videoId}-${processingToken}`);
+    await mkdir(this.config.scratchDir, { recursive: true });
+    await mkdir(path);
     return path;
   }
 

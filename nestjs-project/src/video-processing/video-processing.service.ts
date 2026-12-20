@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { randomUUID } from 'crypto';
 import { readFile } from 'fs/promises';
 import { join } from 'path';
 import type { Repository } from 'typeorm';
@@ -38,10 +39,34 @@ interface PlaybackOutcome {
   mime_type: string | null;
 }
 
+/** Ownership of one processing run, taken by `claim()`. */
+export interface ProcessingClaim {
+  videoId: string;
+  /** Fresh UUID of this run; only its holder may set `pronto`/`erro`. */
+  token: string;
+  originalKey: string;
+}
+
+interface ClaimedRow {
+  id: string;
+  original_key: string;
+}
+
 /**
  * Turns an uploaded video in `processando` into `pronto`: real size check,
  * metadata, faststart rendition (when the codecs allow it) and thumbnail.
- * Safe to run more than once for the same video (phase-03-videos/TD-08).
+ *
+ * BullMQ delivers a job at least once (lost lock, stalled job, two workers),
+ * so the same video may be processed by two runs at the same time. Each run
+ * first claims the video with its own token (`claim`); the final `pronto` and
+ * `markFailed` only apply while that token still owns the row, so the last
+ * claimer wins and an outdated run can no longer change the status.
+ *
+ * The generated objects use deterministic keys (`playbackObjectKey`,
+ * `thumbnailObjectKey`): two runs over the same original produce the same
+ * content, so overwriting is harmless. They are written first and only become
+ * visible through the conditional `pronto` update — media routes answer only
+ * for `pronto` and read the keys from the row.
  */
 @Injectable()
 export class VideoProcessingService {
@@ -56,34 +81,51 @@ export class VideoProcessingService {
   ) {}
 
   /**
-   * Throws `VideoProcessingFailure` when the file cannot be processed; any
-   * other error is transient. Writing `erro` is the consumer's job.
+   * Atomically takes ownership of a video in `processando` with a new token
+   * (and restarts `processing_started_at`, the sweeper's stuck clock). A
+   * previous owner loses it. `null` when the video is missing or no longer in
+   * `processando`: there is nothing to do.
    */
-  async process(
-    videoId: string,
-    attemptsMade: number,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const video = await this.videoRepository.findOneBy({ id: videoId });
-    if (!video || video.status !== VideoStatus.PROCESSANDO) {
-      this.logger.log(
-        `skipping video ${videoId}: status is ${video?.status ?? 'missing'}`,
-      );
-      return;
-    }
+  async claim(videoId: string): Promise<ProcessingClaim | null> {
+    const token = randomUUID();
+    const result = await this.videoRepository
+      .createQueryBuilder()
+      .update(Video)
+      .set({ processing_token: token, processing_started_at: () => 'now()' })
+      .where('id = :id AND status = :status', {
+        id: videoId,
+        status: VideoStatus.PROCESSANDO,
+      })
+      .returning(['id', 'original_key'])
+      .execute();
+    const [row] = result.raw as ClaimedRow[];
+    if (!row) return null;
+    return { videoId: row.id, token, originalKey: row.original_key };
+  }
 
-    const scratch = await this.scratchDirectory.create(videoId, attemptsMade);
+  /**
+   * Returns `true` when this run set `pronto`, `false` when it lost ownership
+   * meanwhile (the row is left alone). Throws `VideoProcessingFailure` when the
+   * file cannot be processed or the deadline (`signal`) passed; any other
+   * error is transient. Writing `erro` is the consumer's job (`markFailed`).
+   *
+   * `signal` reaches every storage call and ffmpeg run. It is checked again
+   * right before `pronto`, so a step that finishes after the deadline never
+   * turns the video `pronto`.
+   */
+  async process(claim: ProcessingClaim, signal: AbortSignal): Promise<boolean> {
+    const { videoId, token, originalKey } = claim;
+    const scratch = await this.scratchDirectory.create(videoId, token);
     try {
-      const head = await this.storage.headObject(video.original_key);
+      const head = await this.storage.headObject(originalKey, signal);
       if (head.contentLength > MAX_VIDEO_SIZE_BYTES) {
         throw new VideoProcessingFailure(
           VIDEO_PROCESSING_FAILURE_REASONS.SIZE_EXCEEDED,
         );
       }
 
-      const inputUrl = await this.storage.presignInternalGet(
-        video.original_key,
-      );
+      // Local signing, no request to the storage: nothing to abort.
+      const inputUrl = await this.storage.presignInternalGet(originalKey);
       const probe = await this.probe(inputUrl, signal);
 
       const playback = isPlaybackCompatible(probe)
@@ -102,8 +144,18 @@ export class VideoProcessingService {
         signal,
       );
 
-      await this.videoRepository.update(
-        { id: videoId, status: VideoStatus.PROCESSANDO },
+      if (signal.aborted) {
+        throw new VideoProcessingFailure(
+          VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+        );
+      }
+
+      const result = await this.videoRepository.update(
+        {
+          id: videoId,
+          status: VideoStatus.PROCESSANDO,
+          processing_token: token,
+        },
         {
           status: VideoStatus.PRONTO,
           duration_seconds: probe.duration_seconds,
@@ -116,26 +168,46 @@ export class VideoProcessingService {
           size_bytes: head.contentLength,
           thumbnail_key: thumbnailKey,
           failure_reason: null,
+          processing_token: null,
           ...playback,
         },
       );
+      if (!result.affected) {
+        this.logger.warn(
+          `video ${videoId}: run ${token} lost ownership; pronto not written`,
+        );
+        return false;
+      }
+      return true;
     } finally {
       await this.scratchDirectory.remove(scratch);
     }
   }
 
   /**
-   * Final failure of the processing job (TD-08/TD-09): `processando` → `erro`
-   * with the reason. A video that already left `processando` is not touched.
+   * Final failure of the processing run (TD-08/TD-09): `processando` → `erro`
+   * with the reason, only while `token` still owns the video. Returns `false`
+   * when it does not (another run took over, or the video already left
+   * `processando`) — the row is not touched.
    */
   async markFailed(
     videoId: string,
+    token: string,
     reason: VideoProcessingFailureReason,
-  ): Promise<void> {
-    await this.videoRepository.update(
-      { id: videoId, status: VideoStatus.PROCESSANDO },
-      { status: VideoStatus.ERRO, failure_reason: reason },
+  ): Promise<boolean> {
+    const result = await this.videoRepository.update(
+      {
+        id: videoId,
+        status: VideoStatus.PROCESSANDO,
+        processing_token: token,
+      },
+      {
+        status: VideoStatus.ERRO,
+        failure_reason: reason,
+        processing_token: null,
+      },
     );
+    return (result.affected ?? 0) > 0;
   }
 
   /** The file is unreadable as a video: no retry can fix it (TD-07). */
@@ -193,8 +265,9 @@ export class VideoProcessingService {
     );
     await this.storage.putObject(
       key,
-      await readFile(outputPath),
+      await readFile(outputPath, { signal }),
       THUMBNAIL_MIME_TYPE,
+      signal,
     );
     return key;
   }

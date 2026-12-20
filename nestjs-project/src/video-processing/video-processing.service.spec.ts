@@ -15,7 +15,10 @@ import {
 } from '../videos/entities/video.entity';
 import { ScratchDirectory } from './scratch-directory';
 import { VideoProcessingFailure } from './video-processing.failure';
-import { VideoProcessingService } from './video-processing.service';
+import {
+  type ProcessingClaim,
+  VideoProcessingService,
+} from './video-processing.service';
 
 jest.mock('fs/promises', () => ({
   ...jest.requireActual<typeof import('fs/promises')>('fs/promises'),
@@ -23,11 +26,21 @@ jest.mock('fs/promises', () => ({
 }));
 
 const VIDEO_ID = '7c9e6679-7425-40de-944b-e07fc1f90ae7';
-const ATTEMPTS_MADE = 1;
-const SCRATCH = `/scratch/${VIDEO_ID}-${ATTEMPTS_MADE}`;
+const TOKEN = 'b1f3c2d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+const SCRATCH = `/scratch/${VIDEO_ID}-${TOKEN}`;
 const ORIGINAL_KEY = `videos/${VIDEO_ID}/original`;
 const INPUT_URL = 'http://minio:9000/bucket/original?X-Amz-Signature=abc';
 const THUMBNAIL_BYTES = Buffer.from('jpeg');
+const CLAIM: ProcessingClaim = {
+  videoId: VIDEO_ID,
+  token: TOKEN,
+  originalKey: ORIGINAL_KEY,
+};
+const OWNED_ROW = {
+  id: VIDEO_ID,
+  status: VideoStatus.PROCESSANDO,
+  processing_token: TOKEN,
+};
 
 const H264_PROBE: ProbeResult = {
   duration_seconds: 12.5,
@@ -39,13 +52,9 @@ const H264_PROBE: ProbeResult = {
   bitrate: 4000000,
 };
 
-function buildVideo(status: VideoStatus): Video {
-  return { id: VIDEO_ID, status, original_key: ORIGINAL_KEY } as Video;
-}
-
 describe('VideoProcessingService', () => {
   let service: VideoProcessingService;
-  const repository = { findOneBy: jest.fn(), update: jest.fn() };
+  const repository = { update: jest.fn() };
   const storage = {
     headObject: jest.fn(),
     presignInternalGet: jest.fn(),
@@ -62,7 +71,6 @@ describe('VideoProcessingService', () => {
 
   beforeEach(async () => {
     jest.resetAllMocks();
-    repository.findOneBy.mockResolvedValue(buildVideo(VideoStatus.PROCESSANDO));
     repository.update.mockResolvedValue({ affected: 1 });
     storage.headObject.mockResolvedValue({
       contentLength: 5_000_000,
@@ -85,39 +93,16 @@ describe('VideoProcessingService', () => {
     service = module.get(VideoProcessingService);
   });
 
-  describe('when the video is not in processando', () => {
-    it.each([VideoStatus.RASCUNHO, VideoStatus.PRONTO, VideoStatus.ERRO])(
-      'should do nothing for status %s',
-      async (status) => {
-        repository.findOneBy.mockResolvedValue(buildVideo(status));
-
-        await service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
-
-        expect(scratchDirectory.create).not.toHaveBeenCalled();
-        expect(storage.headObject).not.toHaveBeenCalled();
-        expect(ffmpeg.probe).not.toHaveBeenCalled();
-        expect(repository.update).not.toHaveBeenCalled();
-      },
-    );
-
-    it('should do nothing when the video no longer exists', async () => {
-      repository.findOneBy.mockResolvedValue(null);
-
-      await service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
-
-      expect(scratchDirectory.create).not.toHaveBeenCalled();
-      expect(repository.update).not.toHaveBeenCalled();
-    });
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   describe('with a browser-compatible video', () => {
-    it('should remux, upload the playback rendition and the thumbnail, and mark it pronto', async () => {
-      await service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
+    it('should remux, upload the playback rendition and the thumbnail, and mark it pronto with its token', async () => {
+      await expect(service.process(CLAIM, signal)).resolves.toBe(true);
 
-      expect(scratchDirectory.create).toHaveBeenCalledWith(
-        VIDEO_ID,
-        ATTEMPTS_MADE,
-      );
+      expect(scratchDirectory.create).toHaveBeenCalledWith(VIDEO_ID, TOKEN);
+      expect(storage.headObject).toHaveBeenCalledWith(ORIGINAL_KEY, signal);
       expect(storage.presignInternalGet).toHaveBeenCalledWith(ORIGINAL_KEY);
       expect(ffmpeg.remuxFaststart).toHaveBeenCalledWith(
         INPUT_URL,
@@ -140,33 +125,32 @@ describe('VideoProcessingService', () => {
         `videos/${VIDEO_ID}/thumbnail.jpg`,
         THUMBNAIL_BYTES,
         'image/jpeg',
+        signal,
       );
-      expect(repository.update).toHaveBeenCalledWith(
-        { id: VIDEO_ID, status: VideoStatus.PROCESSANDO },
-        {
-          status: VideoStatus.PRONTO,
-          duration_seconds: 12.5,
-          width: 1920,
-          height: 1080,
-          video_codec: 'h264',
-          audio_codec: 'aac',
-          container_format: 'mov,mp4,m4a,3gp,3g2,mj2',
-          bitrate: 4000000,
-          size_bytes: 5_000_000,
-          thumbnail_key: `videos/${VIDEO_ID}/thumbnail.jpg`,
-          failure_reason: null,
-          playback_key: `videos/${VIDEO_ID}/playback.mp4`,
-          playback_compatible: true,
-          mime_type: 'video/mp4',
-        },
-      );
+      expect(repository.update).toHaveBeenCalledWith(OWNED_ROW, {
+        status: VideoStatus.PRONTO,
+        duration_seconds: 12.5,
+        width: 1920,
+        height: 1080,
+        video_codec: 'h264',
+        audio_codec: 'aac',
+        container_format: 'mov,mp4,m4a,3gp,3g2,mj2',
+        bitrate: 4000000,
+        size_bytes: 5_000_000,
+        thumbnail_key: `videos/${VIDEO_ID}/thumbnail.jpg`,
+        failure_reason: null,
+        processing_token: null,
+        playback_key: `videos/${VIDEO_ID}/playback.mp4`,
+        playback_compatible: true,
+        mime_type: 'video/mp4',
+      });
       expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
     });
 
     it('should take the thumbnail at the first frame when the duration is unknown', async () => {
       ffmpeg.probe.mockResolvedValue({ ...H264_PROBE, duration_seconds: null });
 
-      await service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
+      await service.process(CLAIM, signal);
 
       expect(ffmpeg.extractThumbnail).toHaveBeenCalledWith(
         INPUT_URL,
@@ -197,7 +181,7 @@ describe('VideoProcessingService', () => {
         contentType: 'video/webm',
       });
 
-      await service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
+      await service.process(CLAIM, signal);
 
       expect(ffmpeg.remuxFaststart).not.toHaveBeenCalled();
       expect(storage.uploadFile).not.toHaveBeenCalled();
@@ -205,9 +189,10 @@ describe('VideoProcessingService', () => {
         `videos/${VIDEO_ID}/thumbnail.jpg`,
         THUMBNAIL_BYTES,
         'image/jpeg',
+        signal,
       );
       expect(repository.update).toHaveBeenCalledWith(
-        { id: VIDEO_ID, status: VideoStatus.PROCESSANDO },
+        OWNED_ROW,
         expect.objectContaining({
           status: VideoStatus.PRONTO,
           playback_key: null,
@@ -225,12 +210,58 @@ describe('VideoProcessingService', () => {
         contentType: undefined,
       });
 
-      await service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
+      await service.process(CLAIM, signal);
 
       expect(repository.update).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ mime_type: null }),
       );
+    });
+  });
+
+  describe('ownership', () => {
+    it('should return false, after cleaning the scratch, when the token no longer owns the video', async () => {
+      repository.update.mockResolvedValue({ affected: 0 });
+
+      await expect(service.process(CLAIM, signal)).resolves.toBe(false);
+
+      expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
+    });
+  });
+
+  describe('deadline', () => {
+    it('should not mark pronto when the thumbnail upload answers after the deadline', async () => {
+      jest.useFakeTimers();
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 1000);
+      // Ignores the signal and answers 4 s later, past the 1 s deadline.
+      storage.putObject.mockImplementation(
+        () => new Promise((resolve) => setTimeout(resolve, 5000)),
+      );
+
+      const result = service.process(CLAIM, controller.signal);
+      const settled = expect(result).rejects.toMatchObject({
+        name: 'VideoProcessingFailure',
+        reason: 'PROCESSING_TIMEOUT',
+      });
+      await jest.advanceTimersByTimeAsync(5000);
+
+      await settled;
+      expect(repository.update).not.toHaveBeenCalled();
+      expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
+    });
+
+    it('should not mark pronto when the signal is aborted before the final update', async () => {
+      const controller = new AbortController();
+      ffmpeg.extractThumbnail.mockImplementation(() => {
+        controller.abort();
+        return Promise.resolve();
+      });
+
+      await expect(
+        service.process(CLAIM, controller.signal),
+      ).rejects.toMatchObject({ reason: 'PROCESSING_TIMEOUT' });
+      expect(repository.update).not.toHaveBeenCalled();
     });
   });
 
@@ -241,7 +272,7 @@ describe('VideoProcessingService', () => {
         contentType: 'video/mp4',
       });
 
-      const result = service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
+      const result = service.process(CLAIM, signal);
 
       await expect(result).rejects.toBeInstanceOf(VideoProcessingFailure);
       await expect(result).rejects.toMatchObject({
@@ -259,7 +290,7 @@ describe('VideoProcessingService', () => {
         contentType: 'video/mp4',
       });
 
-      await service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
+      await service.process(CLAIM, signal);
 
       expect(repository.update).toHaveBeenCalled();
     });
@@ -276,7 +307,7 @@ describe('VideoProcessingService', () => {
     ])('should reject with PROBE_FAILED when %s', async (_label, error) => {
       ffmpeg.probe.mockRejectedValue(error);
 
-      const result = service.process(VIDEO_ID, ATTEMPTS_MADE, signal);
+      const result = service.process(CLAIM, signal);
 
       await expect(result).rejects.toMatchObject({
         name: 'VideoProcessingFailure',
@@ -293,9 +324,7 @@ describe('VideoProcessingService', () => {
       const aborted = new ProcessAbortedError('ffprobe');
       ffmpeg.probe.mockRejectedValue(aborted);
 
-      await expect(
-        service.process(VIDEO_ID, ATTEMPTS_MADE, signal),
-      ).rejects.toBe(aborted);
+      await expect(service.process(CLAIM, signal)).rejects.toBe(aborted);
       expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
     });
 
@@ -303,11 +332,31 @@ describe('VideoProcessingService', () => {
       const uploadError = new Error('connection reset');
       storage.uploadFile.mockRejectedValue(uploadError);
 
-      await expect(
-        service.process(VIDEO_ID, ATTEMPTS_MADE, signal),
-      ).rejects.toBe(uploadError);
+      await expect(service.process(CLAIM, signal)).rejects.toBe(uploadError);
       expect(repository.update).not.toHaveBeenCalled();
       expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
+    });
+  });
+
+  describe('markFailed', () => {
+    it('should set erro only on the row the token still owns and report it', async () => {
+      await expect(
+        service.markFailed(VIDEO_ID, TOKEN, 'PROBE_FAILED'),
+      ).resolves.toBe(true);
+
+      expect(repository.update).toHaveBeenCalledWith(OWNED_ROW, {
+        status: VideoStatus.ERRO,
+        failure_reason: 'PROBE_FAILED',
+        processing_token: null,
+      });
+    });
+
+    it('should return false when the token lost ownership', async () => {
+      repository.update.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.markFailed(VIDEO_ID, TOKEN, 'PROBE_FAILED'),
+      ).resolves.toBe(false);
     });
   });
 });

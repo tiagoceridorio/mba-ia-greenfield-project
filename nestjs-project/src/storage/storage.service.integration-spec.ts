@@ -314,6 +314,35 @@ describe('StorageService (integration, MinIO)', () => {
       }
     });
 
+    it('putObject rejects with AbortError and writes nothing when the signal is already aborted', async () => {
+      const key = newKey('thumbnail.jpg');
+      const controller = new AbortController();
+      controller.abort();
+
+      await expect(
+        storage.putObject(
+          key,
+          randomBytes(10),
+          'image/jpeg',
+          controller.signal,
+        ),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      await expect(storage.headObject(key)).rejects.toBeInstanceOf(
+        MediaNotFoundException,
+      );
+    });
+
+    it('headObject rejects with AbortError, not a storage error, when the signal is already aborted', async () => {
+      const key = newKey('thumbnail.jpg');
+      await storage.putObject(key, randomBytes(10), 'image/jpeg');
+      const controller = new AbortController();
+      controller.abort();
+
+      await expect(
+        storage.headObject(key, controller.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
     it('deleteObject removes the object', async () => {
       const key = newKey('thumbnail.jpg');
       await storage.putObject(key, randomBytes(10), 'image/jpeg');

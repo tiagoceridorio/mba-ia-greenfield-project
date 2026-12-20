@@ -224,10 +224,12 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return uploads;
   }
 
-  async headObject(key: string): Promise<ObjectMetadata> {
+  /** `signal` aborts the request: the promise rejects with `AbortError`. */
+  async headObject(key: string, signal?: AbortSignal): Promise<ObjectMetadata> {
     try {
       const result = await this.internalClient.send(
         new HeadObjectCommand({ Bucket: this.config.bucket, Key: key }),
+        { abortSignal: signal },
       );
       return {
         contentLength: result.ContentLength ?? 0,
@@ -244,10 +246,12 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  /** `signal` aborts the request: the promise rejects with `AbortError`. */
   async putObject(
     key: string,
     body: PutObjectCommandInput['Body'],
     contentType: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     await this.internalClient.send(
       new PutObjectCommand({
@@ -256,6 +260,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
         Body: body,
         ContentType: contentType,
       }),
+      { abortSignal: signal },
     );
   }
 
