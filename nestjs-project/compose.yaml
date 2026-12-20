@@ -17,6 +17,24 @@ services:
       valkey:
         condition: service_healthy
 
+  # Video processing worker (TD-05): same image and code as the API, no HTTP
+  # port. Scratch files live in a dedicated named volume (TD-06).
+  video-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    command: npm run start:worker:dev
+    volumes:
+      - .:/home/node/app
+      - video-scratch:/var/tmp/streamtube
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+
   db:
     image: postgres:17
     ports:
@@ -75,3 +93,4 @@ services:
 volumes:
   minio-data:
   valkey-data:
+  video-scratch:

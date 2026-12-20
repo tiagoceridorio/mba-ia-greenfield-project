@@ -27,7 +27,10 @@ import {
   THUMBNAIL_MIME_TYPE,
   VIDEO_PROCESSING_FAILURE_REASONS,
 } from './video-processing.constants';
-import { VideoProcessingFailure } from './video-processing.failure';
+import {
+  VideoProcessingFailure,
+  type VideoProcessingFailureReason,
+} from './video-processing.failure';
 
 interface PlaybackOutcome {
   playback_key: string | null;
@@ -119,6 +122,20 @@ export class VideoProcessingService {
     } finally {
       await this.scratchDirectory.remove(scratch);
     }
+  }
+
+  /**
+   * Final failure of the processing job (TD-08/TD-09): `processando` → `erro`
+   * with the reason. A video that already left `processando` is not touched.
+   */
+  async markFailed(
+    videoId: string,
+    reason: VideoProcessingFailureReason,
+  ): Promise<void> {
+    await this.videoRepository.update(
+      { id: videoId, status: VideoStatus.PROCESSANDO },
+      { status: VideoStatus.ERRO, failure_reason: reason },
+    );
   }
 
   /** The file is unreadable as a video: no retry can fix it (TD-07). */

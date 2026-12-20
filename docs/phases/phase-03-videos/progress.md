@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 10/15 completed
+**SIs:** 11/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -133,9 +133,19 @@
   - **Avisos já existentes na saída do Jest, sem relação com este SI:** `--localstorage-file was provided without a valid path` (Node) e o `DeprecationWarning` do `pg` sobre `client.query()` concorrente nas suítes de integração.
 
 ### SI-03.10 — Worker de processamento (consumer, entrypoint e container)
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 17 passing — `video-processing.consumer.spec.ts` 14 + `video-processing.consumer.integration-spec.ts` 1 (Valkey, Postgres, MinIO e ffmpeg reais; `QUEUE_PREFIX` `streamtube-it-consumer-<uuid>`) + `worker.module.spec.ts` 2. Rodados 2× seguidas com o mesmo resultado, e o Jest terminou sozinho. Conferido também em 20/12/2026 no container: `npx tsc --noEmit` exit 0; `npx eslint '{src,apps,libs,test}/**/*.ts' --max-warnings 0` sem erros nem avisos; `npx jest --runInBand --forceExit` 43 suítes / 300 testes; `npm run test:e2e` 4 suítes / 59 testes (o `AppModule` refatorado sobe igual). Compose: `docker compose up -d --build video-worker` → serviço `Up`, sem porta publicada, log `[VideoProcessingConsumer] connected, listening on queue "video-processing"`; `docker compose exec video-worker ls -ld /var/tmp/streamtube` → `node:node`; uma pasta `leftover-0` criada antes de `docker compose restart video-worker` não existe depois do boot.
+- **Observations:**
+  - **`autorun: false` + `start()` (ajuste ao plano):** o `@nestjs/bullmq` 11 cria os workers no `onModuleInit` do `BullRegistrar`, que roda antes do `onApplicationBootstrap` do `WorkerModule`. Com `autorun` padrão, um job poderia começar antes de `ScratchDirectory.removeAll()` e ter a pasta apagada no meio. O consumer usa `@Processor(VIDEO_PROCESSING_QUEUE, { concurrency: 1, autorun: false })` e o `WorkerModule.onApplicationBootstrap` chama `removeAll()` e só então `consumer.start()`, que dispara `worker.run()` sem `await` (só resolve quando o worker fecha; é o mesmo que o `autorun` do BullMQ faz). Isso também deixa o teste de integração controlar quando o worker começa.
+  - **`WorkerModule` importa `UsersModule` (não previsto no plano):** com `autoLoadEntities`, o worker só via `Video`, e o TypeORM falhava com `Entity metadata for Video#channel was not found` (pego pelo `worker.module.spec.ts`; o container também não subiria). `UsersModule` traz `User` e, via `ChannelsModule`, `Channel`, registrados pelos módulos donos, como pede `.claude/rules/nestjs-modules.md`.
+  - **`Dockerfile.dev` alterado:** cria `/var/tmp/streamtube` com dono `node` antes do `USER node`. Um volume nomeado novo herda o dono da pasta da imagem; sem isso a pasta seria de `root` e o worker não conseguiria escrever no scratch. A imagem do `nestjs-api` não foi reconstruída (só a do `video-worker`); ela ganha a pasta no próximo build, sem efeito no que já roda.
+  - **Timeout:** vem de `videoConfig.processingTimeoutMs` (`VIDEO_PROCESSING_TIMEOUT_MS`, 2 h). Qualquer erro depois que o sinal foi abortado pelo timer vira `UnrecoverableError('PROCESSING_TIMEOUT')`, e não só os de `name === 'AbortError'`: um erro de rede do S3 causado pelo abort também conta como timeout. `PROCESSING_TIMEOUT` e `RETRIES_EXHAUSTED` entraram em `VIDEO_PROCESSING_FAILURE_REASONS`.
+  - **`markFailed`** é um `update({ id, status: 'processando' }, { status: 'erro', failure_reason })` no `VideoProcessingService`. Um `UnrecoverableError` com mensagem fora dos motivos conhecidos (não acontece hoje) grava `RETRIES_EXHAUSTED` e registra um aviso. Se `markFailed` falhar no handler de `failed`, o erro só vai para o log (handler de evento, permitido por `nestjs-services.md`); o vídeo fica em `processando` e o sweeper (SI-03.11) recolhe.
+  - **Eventos `ready` e `error`:** o consumer também escuta `ready` (é a linha de log que confirma a conexão) e `error`; sem um listener de `error`, um `EventEmitter` derruba o processo quando o Valkey cai.
+  - **API não consome jobs:** o `VideoProcessingConsumer` só está nos `providers` do `WorkerModule`; o `AppModule` não importa nem ele nem o `VideoProcessingModule`. Não há teste automatizado desse critério no plano; vale pela estrutura dos módulos.
+  - **Sufixo `.spec.ts` no `worker.module.spec.ts`:** o plano usa esse nome, mas o teste abre conexão com Postgres e Valkey (como o `videos.module.spec.ts`, já registrado no SI-03.4). Mantive o nome do plano.
+  - Fora do escopo: o `video-worker` roda `nest start --watch`, que grava em `dist/` com `deleteOutDir: true`, e `dist/` é o mesmo diretório do `nestjs-api` (bind mount). Um `npm run build` ou `start:dev` no `nestjs-api` apaga e regrava o `dist/` enquanto o worker observa, e o worker reinicia. Por isso o `npm run build` não foi rodado com o worker no ar; fica para a verificação final. Isolar a saída (por exemplo, um `outDir` próprio para o worker) fica como tarefa separada.
+  - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.11 — Varredura periódica (uploads parados e processamento travado)
 - **Status:** pending
@@ -156,3 +166,5 @@
 - **Status:** pending
 - **Tests:** pending
 - **Observations:** none
+
+  - **Correção na revisão do SI-03.10 (dist compartilhado):** `nestjs-api` e `video-worker` rodavam `nest start --watch` sobre o mesmo `dist/`, com `deleteOutDir: true`. A recompilação de um apagava a saída do outro, e o log do worker mostrou uma queda real (`npm error command sh -c nest start --watch --entryFile worker`). O worker de desenvolvimento passou a compilar para `dist-worker/` (`tsconfig.worker.json`, `start:worker:dev --path tsconfig.worker.json`), que entrou no `.gitignore` e no exclude do `tsconfig.build.json`. O `start:worker` de produção continua `node dist/worker`, a partir de um build único. Verificado: `npm run build` no `nestjs-api` não derruba mais o worker (que segue `listening on queue "video-processing"`). Suíte com 300 testes, e2e com 59, tsc e lint verdes.
