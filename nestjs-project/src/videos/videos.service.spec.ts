@@ -8,6 +8,7 @@ import storageConfig from '../config/storage.config';
 import videoConfig from '../config/video.config';
 import {
   StorageTimeoutException,
+  MediaNotFoundException,
   UploadNotFoundException,
 } from '../storage/storage.exceptions';
 import { StorageService, type StoredPart } from '../storage/storage.service';
@@ -396,12 +397,30 @@ describe('VideosService', () => {
       const { service, manager, storageService, queue } = mocks;
       readyToComplete(mocks);
       storageService.listParts.mockRejectedValue(new UploadNotFoundException());
+      storageService.headObject.mockRejectedValue(new MediaNotFoundException());
 
       await expect(
         service.completeUpload(USER_ID, 'video-1'),
       ).rejects.toBeInstanceOf(UploadNotFoundException);
       expect(manager.update).not.toHaveBeenCalled();
       expect(queue.enqueue).not.toHaveBeenCalled();
+    });
+
+    it('should recover a complete whose object the storage already assembled', async () => {
+      const mocks = await setup();
+      const { service, manager, storageService, queue } = mocks;
+      readyToComplete(mocks);
+      storageService.listParts.mockRejectedValue(new UploadNotFoundException());
+
+      await service.completeUpload(USER_ID, 'video-1');
+
+      expect(storageService.completeMultipartUpload).not.toHaveBeenCalled();
+      expect(manager.update).toHaveBeenCalledWith(
+        Video,
+        'video-1',
+        expect.objectContaining({ status: VideoStatus.PROCESSANDO }),
+      );
+      expect(queue.enqueue).toHaveBeenCalled();
     });
 
     it('should throw UPLOAD_INCOMPLETE and keep the multipart when a part is missing', async () => {

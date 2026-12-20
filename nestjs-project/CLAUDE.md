@@ -199,7 +199,7 @@ Upload and processing of videos (phase 03). Plan: `docs/phases/phase-03-videos/`
 
 Media routes answer `409 VIDEO_NOT_READY` unless the status is `pronto`. Error codes: `docs/phases/phase-03-videos/phase-03-videos.md` → `### Error Catalog`, plus the codes added in the review fixes (`docs/phases/phase-03-videos/progress.md` → "Correções da revisão — throttle, concorrência no complete e erros do storage"):
 
-- `409 UPLOAD_NOT_FOUND` — `part-urls` and `upload/complete` when the multipart upload no longer exists in the storage (aborted or expired). The draft is kept (the sweeper removes it); the client starts a new upload. `DELETE …/upload` is idempotent: it answers `204` and deletes the draft even when the upload is already gone.
+- `409 UPLOAD_NOT_FOUND` — `part-urls` and `upload/complete` when the multipart upload no longer exists in the storage (aborted or expired). Exception: if `upload/complete` finds the upload gone but the original object present (a previous complete reached the storage and only its answer was lost, e.g. after `503 STORAGE_TIMEOUT`), the call is recovered and the usual size check decides. The draft is kept (the sweeper removes it); the client starts a new upload. `DELETE …/upload` is idempotent: it answers `204` and deletes the draft even when the upload is already gone.
 - `404 MEDIA_NOT_FOUND` — a media object read by the API (`HEAD`) is missing from the storage. Storage unavailability is not translated and stays `5xx`.
 - `409 INVALID_VIDEO_STATE` is also what the loser of two concurrent `upload/complete` (or complete vs. cancel) receives: both run under a row lock (`SELECT … FOR UPDATE`) and the second re-reads the status.
 

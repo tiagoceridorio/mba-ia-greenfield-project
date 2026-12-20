@@ -11,7 +11,10 @@ import {
 import { ChannelsService } from '../channels/channels.service';
 import storageConfig from '../config/storage.config';
 import videoConfig from '../config/video.config';
-import { UploadNotFoundException } from '../storage/storage.exceptions';
+import {
+  MediaNotFoundException,
+  UploadNotFoundException,
+} from '../storage/storage.exceptions';
 import { StorageService } from '../storage/storage.service';
 import { Video, VideoStatus } from './entities/video.entity';
 import { VideoProcessingQueue } from './queue/video-processing.queue';
@@ -213,23 +216,7 @@ export class VideosService {
         const video = await this.lockUploadingVideo(manager, channelId, id);
         const uploadId = video.upload_id!;
 
-        const parts = await this.storageService.listParts(
-          video.original_key,
-          uploadId,
-          storageDeadline(),
-        );
-        if (
-          !this.hasEveryPartWithSignedSize(video.declared_size_bytes, parts)
-        ) {
-          throw new UploadIncompleteException();
-        }
-
-        await this.storageService.completeMultipartUpload(
-          video.original_key,
-          uploadId,
-          parts.map(({ partNumber, etag }) => ({ partNumber, etag })),
-          storageDeadline(),
-        );
+        await this.assembleUpload(video, uploadId);
 
         const { contentLength } = await this.storageService.headObject(
           video.original_key,
@@ -271,6 +258,48 @@ export class VideosService {
     // Enqueued after the commit: the worker must find the row in `processando`.
     await this.enqueueProcessing(outcome.video.id);
     return outcome.video;
+  }
+  /**
+   * Lists the parts and completes the multipart upload. When the upload is
+   * already gone but the original object exists, a previous `complete` reached
+   * the storage and only its answer was lost (e.g. STORAGE_TIMEOUT after the
+   * storage had assembled the object): the call is recovered instead of
+   * leaving the draft stuck on UPLOAD_NOT_FOUND. The size check that follows
+   * still validates the recovered object.
+   */
+  private async assembleUpload(video: Video, uploadId: string): Promise<void> {
+    let parts: Awaited<ReturnType<StorageService['listParts']>>;
+    try {
+      parts = await this.storageService.listParts(
+        video.original_key,
+        uploadId,
+        storageDeadline(),
+      );
+    } catch (error) {
+      if (!(error instanceof UploadNotFoundException)) throw error;
+      const assembled = await this.storageService
+        .headObject(video.original_key, storageDeadline())
+        .then(
+          () => true,
+          (headError: unknown) => {
+            if (headError instanceof MediaNotFoundException) return false;
+            throw headError;
+          },
+        );
+      if (assembled) return;
+      throw error;
+    }
+
+    if (!this.hasEveryPartWithSignedSize(video.declared_size_bytes, parts)) {
+      throw new UploadIncompleteException();
+    }
+
+    await this.storageService.completeMultipartUpload(
+      video.original_key,
+      uploadId,
+      parts.map(({ partNumber, etag }) => ({ partNumber, etag })),
+      storageDeadline(),
+    );
   }
 
   /**

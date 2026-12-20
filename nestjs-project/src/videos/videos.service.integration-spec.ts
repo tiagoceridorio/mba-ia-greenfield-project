@@ -234,6 +234,35 @@ describe('VideosService (integration — Postgres, MinIO, Valkey)', () => {
       expect(stored.upload_id).not.toBeNull();
       expect(await pendingUploadsOf(draft.id)).toHaveLength(1);
     });
+
+    it('should recover when a previous complete assembled the object but its answer was lost', async () => {
+      const owner = await createOwner();
+      const draft = await createDraft(owner.id, SMALL_VIDEO_BYTES);
+      const part = await service.signPart(owner.id, draft.id, 1);
+      expect(await putPart(part.url, randomBytes(SMALL_VIDEO_BYTES))).toBe(200);
+      const { upload_id } = await videoRepository.findOneByOrFail({
+        id: draft.id,
+      });
+      const key = `videos/${draft.id}/original`;
+      // The storage completes the multipart, but the API never saw the answer
+      // (STORAGE_TIMEOUT): the draft still holds the consumed upload_id.
+      const parts = await storage.listParts(key, upload_id!);
+      await storage.completeMultipartUpload(
+        key,
+        upload_id!,
+        parts.map(({ partNumber, etag }) => ({ partNumber, etag })),
+      );
+
+      await service.completeUpload(owner.id, draft.id);
+
+      const stored = await videoRepository.findOneByOrFail({ id: draft.id });
+      expect(stored.status).toBe(VideoStatus.PROCESSANDO);
+      expect(stored.upload_id).toBeNull();
+      expect(stored.size_bytes).toBe(SMALL_VIDEO_BYTES);
+      expect((await processingQueue.getJob(draft.id))?.data).toEqual({
+        videoId: draft.id,
+      });
+    });
   });
 
   describe('abortUpload', () => {
