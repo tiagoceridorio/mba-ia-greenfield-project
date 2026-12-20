@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 1/15 completed
+**SIs:** 2/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -16,9 +16,13 @@
   - Fora do escopo: o `nestjs-project/CLAUDE.md` ainda manda `npm test -- --runInBand`, o que agora é redundante, e diz que `test:e2e` "already configured", o que só passou a ser verdade agora. Fica para a documentação (SI-03.14).
 
 ### SI-03.1 — Infra: dependências e namespaces de configuração (storage, queue, video)
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** `env.validation.integration-spec.ts` 19 passing (4 antigos de `SWAGGER_ENABLED` + 15 novos). Conferido também: `npx tsc --noEmit` exit 0; `npx eslint '{src,apps,libs,test}/**/*.ts' --max-warnings 0` sem erros nem avisos; `npm run test:e2e` 3 suítes / 52 testes (o `AppModule` sobe com o schema novo).
+- **Observations:**
+  - **Versões fixadas** (`npm install --save-exact` no container, `package.json` e `package-lock.json`): `bullmq@6.9.0`, `@nestjs/bullmq@12.0.2`, `@aws-sdk/client-s3@3.1194.0`, `@aws-sdk/s3-request-presigner@3.1194.0`, `@aws-sdk/lib-storage@3.1194.0`. O major 12 do `@nestjs/bullmq` declara peer `@nestjs/core ^10 || ^11 || ^12` e `bullmq ^3…^6`; `npm ls` lista as cinco sem erro de peer. O `@nestjs-modules/mailer` já trazia `bullmq` como dependência opcional e agora usa a mesma 6.9.0 (deduped).
+  - **Regra cruzada no nível do objeto:** o `.custom` do `Joi.object` só roda quando as chaves passaram na validação individual. Com `VIDEO_PART_SIZE_BYTES = 1048576` o erro vem do `min(5 MiB)` da própria chave; a checagem de 10000 partes é coberta por um teste separado (5 MiB × 10000 + 1 byte). As mensagens citam as chaves envolvidas.
+  - **`.env`:** chaves novas acrescentadas com valores de desenvolvimento (`STORAGE_ACCESS_KEY=streamtube`, `STORAGE_SECRET_KEY=streamtube-dev-secret`). O SI-03.2 precisa usar os mesmos valores em `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD` (ou ajustar os dois). O container `nestjs-api` não foi reiniciado; o Jest lê o `.env` via `dotenv/config`.
+  - Fora do escopo: o `npm install` reporta 106 vulnerabilidades (`npm audit`: 1 low, 77 moderate, 24 high, 4 critical), não avaliadas aqui; fica como tarefa separada de auditoria de dependências.
 
 ### SI-03.2 — Infra: MinIO, Valkey e FFmpeg no ambiente Compose
 - **Status:** pending
