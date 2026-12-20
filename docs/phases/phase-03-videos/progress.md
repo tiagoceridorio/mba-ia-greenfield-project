@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 3/15 completed
+**SIs:** 4/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -38,9 +38,15 @@
   - Fora do escopo: o `nestjs-project/CLAUDE.md` ainda lista só `nestjs-api` e `db` em "Services" e só o `pg_isready` na verificação do ambiente; incluir `minio`, `valkey` e as verificações deles fica para a documentação (SI-03.14).
 
 ### SI-03.3 — StorageService (S3/MinIO) com presigners interno e público
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 14 passing — `storage.module.spec.ts` 1 + `storage.service.integration-spec.ts` 13 (MinIO real do Compose), rodados 2× seguidas com o mesmo resultado e terminando sozinhos sem `--forceExit`. Conferido também: `npx tsc --noEmit` exit 0; `npx eslint '{src,apps,libs,test}/**/*.ts' --max-warnings 0` sem erros nem avisos.
+- **Observations:**
+  - **MinIO e `ListMultipartUploads`:** o MinIO só aplica `Prefix` quando ele é a chave exata do objeto; com prefixo parcial (`videos/`) a resposta vem vazia, e sem prefixo lista tudo (conferido direto no container). `listMultipartUploads(prefix)` mantém a assinatura do plano, mas lista sem `Prefix` e filtra por `key.startsWith(prefix)` no serviço. Um teste a mais prova que uploads fora do prefixo ficam de fora. O sweeper (SI-03.11) usa esse método sem mudança.
+  - **Checksums do SDK:** os dois `S3Client` usam `requestChecksumCalculation`/`responseChecksumValidation: 'WHEN_REQUIRED'`, para que as URLs pré-assinadas não levem parâmetros de checksum que o cliente do navegador não teria como enviar. Não está no plano; é ajuste de configuração do cliente.
+  - **`Content-Length` assinado:** confirmado contra o MinIO — `PUT` com corpo de tamanho diferente do assinado volta `4xx` e a parte não aparece em `listParts` (era o ponto que o `library-refs.md` pedia para provar).
+  - **Escopo do módulo:** `StorageModule` importa `ConfigModule.forFeature(storageConfig)` e **não** foi registrado no `AppModule`; quem o importa é o `VideosModule` (SI-03.6) e o `WorkerModule` (SI-03.10). Constantes do bootstrap (10 tentativas, 1 s) e o `partSize` de 64 MiB ficam em `storage.constants.ts`.
+  - **Erros de storage sem tradução:** `headObject` de chave inexistente propaga o `S3ServiceException` 404 do SDK; a conversão em exceção de domínio fica para quem chama (SI-03.6/SI-03.12).
+  - **Dados de teste no MinIO:** a integração usa o bucket `streamtube-storage-it` (criado pelo próprio bootstrap e mantido entre execuções), com chaves sob `it-storage/<uuid>/` apagadas e multiparts abortados no `afterAll`; o teste de bootstrap cria um bucket `streamtube-it-<uuid>` e o remove no fim. O bucket de desenvolvimento `streamtube-videos` não é tocado.
 
 ### SI-03.4 — Entidade Video e migration
 - **Status:** pending
