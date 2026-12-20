@@ -1,4 +1,5 @@
 import {
+  AbortMultipartUploadCommand,
   DeleteBucketCommand,
   HeadBucketCommand,
   HeadObjectCommand,
@@ -11,6 +12,10 @@ import { mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import storageConfig from '../config/storage.config';
+import {
+  MediaNotFoundException,
+  UploadNotFoundException,
+} from './storage.exceptions';
 import { StorageModule } from './storage.module';
 import { StorageService } from './storage.service';
 
@@ -175,6 +180,72 @@ describe('StorageService (integration, MinIO)', () => {
     });
   });
 
+  describe('upload that no longer exists (aborted straight in the storage)', () => {
+    async function abortedUpload(): Promise<{ key: string; uploadId: string }> {
+      const key = newKey('original');
+      const uploadId = await storage.createMultipartUpload(key, 'video/mp4');
+      const client = rawClient();
+      try {
+        await client.send(
+          new AbortMultipartUploadCommand({
+            Bucket: testConfig().bucket,
+            Key: key,
+            UploadId: uploadId,
+          }),
+        );
+      } finally {
+        client.destroy();
+      }
+      return { key, uploadId };
+    }
+
+    it('listParts throws UPLOAD_NOT_FOUND', async () => {
+      const { key, uploadId } = await abortedUpload();
+
+      await expect(storage.listParts(key, uploadId)).rejects.toBeInstanceOf(
+        UploadNotFoundException,
+      );
+    });
+
+    it('assertMultipartUploadExists throws UPLOAD_NOT_FOUND, and passes for an open upload', async () => {
+      const { key, uploadId } = await abortedUpload();
+      const openKey = newKey('original');
+      const openId = await storage.createMultipartUpload(openKey, 'video/mp4');
+
+      try {
+        await expect(
+          storage.assertMultipartUploadExists(key, uploadId),
+        ).rejects.toBeInstanceOf(UploadNotFoundException);
+        await expect(
+          storage.assertMultipartUploadExists(openKey, openId),
+        ).resolves.toBeUndefined();
+      } finally {
+        await storage.abortMultipartUpload(openKey, openId);
+      }
+    });
+
+    it('completeMultipartUpload throws UPLOAD_NOT_FOUND', async () => {
+      const { key, uploadId } = await abortedUpload();
+
+      await expect(
+        storage.completeMultipartUpload(key, uploadId, [
+          { partNumber: 1, etag: '"etag"' },
+        ]),
+      ).rejects.toBeInstanceOf(UploadNotFoundException);
+    });
+
+    // MinIO answers 204 to aborting an unknown upload (AWS S3 answers
+    // NoSuchUpload, which the service translates). Callers that need a 409
+    // must call assertMultipartUploadExists first, as VideosService does.
+    it('abortMultipartUpload of an unknown upload resolves on MinIO (idempotent)', async () => {
+      const { key, uploadId } = await abortedUpload();
+
+      await expect(
+        storage.abortMultipartUpload(key, uploadId),
+      ).resolves.toBeUndefined();
+    });
+  });
+
   describe('objects', () => {
     it('presignPublicGet serves a Range request with 206 and the requested bytes', async () => {
       const key = newKey('playback.mp4');
@@ -249,8 +320,17 @@ describe('StorageService (integration, MinIO)', () => {
 
       await storage.deleteObject(key);
 
+      await expect(storage.headObject(key)).rejects.toBeInstanceOf(
+        MediaNotFoundException,
+      );
+    });
+
+    it('headObject of a missing key throws MEDIA_NOT_FOUND (404), not the raw S3 error', async () => {
+      const key = newKey('never-written.mp4');
+
       await expect(storage.headObject(key)).rejects.toMatchObject({
-        $metadata: { httpStatusCode: 404 },
+        errorCode: 'MEDIA_NOT_FOUND',
+        httpStatus: 404,
       });
     });
   });

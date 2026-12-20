@@ -188,7 +188,13 @@ Upload and processing of videos (phase 03). Plan: `docs/phases/phase-03-videos/`
 | `GET` | `/videos/:slug/download` | `302` | Redirect to presigned URL with `Content-Disposition: attachment` |
 | `GET` | `/videos/:slug/thumbnail` | `302` | Redirect to presigned URL of the thumbnail |
 
-Media routes answer `409 VIDEO_NOT_READY` unless the status is `pronto`. Error codes: `docs/phases/phase-03-videos/phase-03-videos.md` → `### Error Catalog`.
+Media routes answer `409 VIDEO_NOT_READY` unless the status is `pronto`. Error codes: `docs/phases/phase-03-videos/phase-03-videos.md` → `### Error Catalog`, plus the codes added in the review fixes (`docs/phases/phase-03-videos/progress.md` → "Correções da revisão — throttle, concorrência no complete e erros do storage"):
+
+- `409 UPLOAD_NOT_FOUND` — `part-urls` and `upload/complete` when the multipart upload no longer exists in the storage (aborted or expired). The draft is kept (the sweeper removes it); the client starts a new upload. `DELETE …/upload` is idempotent: it answers `204` and deletes the draft even when the upload is already gone.
+- `404 MEDIA_NOT_FOUND` — a media object read by the API (`HEAD`) is missing from the storage. Storage unavailability is not translated and stays `5xx`.
+- `409 INVALID_VIDEO_STATE` is also what the loser of two concurrent `upload/complete` (or complete vs. cancel) receives: both run under a row lock (`SELECT … FOR UPDATE`) and the second re-reads the status.
+
+**Rate limit:** the global `ThrottlerModule` (in `AuthModule`) allows 10 requests/min per client and route; that stays for `/auth/*`. `VideosController` overrides it with `@Throttle` to `VIDEOS_THROTTLE` (600 requests per 60 s per client and route, `src/videos/videos.constants.ts`), because a 10 GB upload signs 160 parts in a row. Above it: `429 Too Many Requests` (the throttler's own body, not the error envelope). Proven with the real guard in `test/videos-throttle.e2e-spec.ts`.
 
 **Status** (`videos_status_enum`): `rascunho` (upload open) → `processando` (job queued or running) → `pronto` | `erro`. `failure_reason`: `SIZE_MISMATCH` (set by the API at complete), `PROBE_FAILED`, `SIZE_EXCEEDED`, `PROCESSING_TIMEOUT`, `RETRIES_EXHAUSTED` (set by the worker).
 

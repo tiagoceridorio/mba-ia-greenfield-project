@@ -27,8 +27,10 @@ import {
   VIDEO_MAINTENANCE_QUEUE,
   VIDEO_PROCESSING_QUEUE,
 } from './queue/video-queue.constants';
+import { UploadNotFoundException } from '../storage/storage.exceptions';
 import {
   InvalidPartNumberException,
+  InvalidVideoStateException,
   UploadIncompleteException,
   VideoNotFoundException,
 } from './videos.exceptions';
@@ -239,6 +241,113 @@ describe('VideosService (integration — Postgres, MinIO, Valkey)', () => {
 
       expect(await videoRepository.findOneBy({ id: draft.id })).toBeNull();
       expect(await pendingUploadsOf(draft.id)).toHaveLength(0);
+    });
+  });
+
+  describe('concurrency (row lock on complete and abort)', () => {
+    async function uploadedDraft() {
+      const owner = await createOwner();
+      const draft = await createDraft(owner.id, SMALL_VIDEO_BYTES);
+      const content = randomBytes(SMALL_VIDEO_BYTES);
+      const part = await service.signPart(owner.id, draft.id, 1);
+      expect(await putPart(part.url, content)).toBe(200);
+      return { owner, draft };
+    }
+
+    it('should let exactly one of two simultaneous completes win; the other gets INVALID_VIDEO_STATE', async () => {
+      const { owner, draft } = await uploadedDraft();
+
+      const results = await Promise.allSettled([
+        service.completeUpload(owner.id, draft.id),
+        service.completeUpload(owner.id, draft.id),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0].reason).toBeInstanceOf(InvalidVideoStateException);
+
+      const stored = await videoRepository.findOneByOrFail({ id: draft.id });
+      expect(stored.status).toBe(VideoStatus.PROCESSANDO);
+      expect(stored.size_bytes).toBe(SMALL_VIDEO_BYTES);
+      const head = await storage.headObject(`videos/${draft.id}/original`);
+      expect(head.contentLength).toBe(SMALL_VIDEO_BYTES);
+      expect(await pendingUploadsOf(draft.id)).toHaveLength(0);
+      const jobs = await processingQueue.getJobs([
+        'waiting',
+        'delayed',
+        'prioritized',
+        'active',
+      ]);
+      expect(jobs.filter((job) => job.data.videoId === draft.id)).toHaveLength(
+        1,
+      );
+    });
+
+    it('should serialize complete and abort: one wins and the other gets a domain error', async () => {
+      const { owner, draft } = await uploadedDraft();
+
+      const [complete, abort] = await Promise.allSettled([
+        service.completeUpload(owner.id, draft.id),
+        service.abortUpload(owner.id, draft.id),
+      ]);
+
+      const stored = await videoRepository.findOneBy({ id: draft.id });
+      if (complete.status === 'fulfilled') {
+        expect(abort.status).toBe('rejected');
+        expect((abort as PromiseRejectedResult).reason).toBeInstanceOf(
+          InvalidVideoStateException,
+        );
+        expect(stored?.status).toBe(VideoStatus.PROCESSANDO);
+      } else {
+        expect(abort.status).toBe('fulfilled');
+        // The draft was deleted under the lock: the complete sees no row.
+        expect(complete.reason).toBeInstanceOf(VideoNotFoundException);
+        expect(stored).toBeNull();
+      }
+    });
+  });
+
+  describe('upload aborted straight in the storage', () => {
+    async function draftWithAbortedUpload() {
+      const owner = await createOwner();
+      const draft = await createDraft(owner.id, SMALL_VIDEO_BYTES);
+      const { upload_id } = await videoRepository.findOneByOrFail({
+        id: draft.id,
+      });
+      await storage.abortMultipartUpload(
+        `videos/${draft.id}/original`,
+        upload_id!,
+      );
+      return { owner, draft };
+    }
+
+    it('should throw UPLOAD_NOT_FOUND from complete and part-urls, keeping the draft', async () => {
+      const { owner, draft } = await draftWithAbortedUpload();
+
+      await expect(
+        service.completeUpload(owner.id, draft.id),
+      ).rejects.toBeInstanceOf(UploadNotFoundException);
+      await expect(
+        service.signPart(owner.id, draft.id, 1),
+      ).rejects.toBeInstanceOf(UploadNotFoundException);
+
+      const stored = await videoRepository.findOneByOrFail({ id: draft.id });
+      expect(stored.status).toBe(VideoStatus.RASCUNHO);
+      expect(await processingQueue.getJob(draft.id)).toBeUndefined();
+    });
+
+    it('should still cancel (delete the draft) when the upload is already gone', async () => {
+      const { owner, draft } = await draftWithAbortedUpload();
+
+      await expect(
+        service.abortUpload(owner.id, draft.id),
+      ).resolves.toBeUndefined();
+
+      expect(await videoRepository.findOneBy({ id: draft.id })).toBeNull();
     });
   });
 

@@ -320,6 +320,58 @@ describe('Videos upload & read (e2e)', () => {
     expect((repeated.body as ErrorResponse).error).toBe('INVALID_VIDEO_STATE');
   });
 
+  it('complete-upload-concurrent-requests-one-200-one-409', async () => {
+    const draft = await createVideo(ownerToken, SMALL_VIDEO_BYTES);
+    const part = (await signPart(ownerToken, draft.id, 1).expect(201))
+      .body as PartUrlResponse;
+    const put = await fetch(part.url, {
+      method: 'PUT',
+      body: new Uint8Array(part.content_length),
+    });
+    await put.arrayBuffer();
+    expect(put.status).toBe(200);
+
+    const responses = await Promise.all([
+      completeUpload(ownerToken, draft.id),
+      completeUpload(ownerToken, draft.id),
+    ]);
+
+    expect(responses.map((res) => res.status).sort()).toEqual([200, 409]);
+    const conflict = responses.find((res) => res.status === 409)!;
+    expect((conflict.body as ErrorResponse).error).toBe('INVALID_VIDEO_STATE');
+    const head = await storage.headObject(`videos/${draft.id}/original`);
+    expect(head.contentLength).toBe(SMALL_VIDEO_BYTES);
+  });
+
+  it('upload-gone-from-storage-answers-409-on-complete-and-part-urls-and-cancel-still-works', async () => {
+    const draft = await createVideo(ownerToken, SMALL_VIDEO_BYTES);
+    const { upload_id } = await dataSource
+      .getRepository(Video)
+      .findOneByOrFail({ id: draft.id });
+    // Aborted behind the API's back, as an expired upload would be.
+    await storage.abortMultipartUpload(
+      `videos/${draft.id}/original`,
+      upload_id!,
+    );
+
+    for (const res of [
+      await completeUpload(ownerToken, draft.id),
+      await signPart(ownerToken, draft.id, 1),
+    ]) {
+      expect(res.status).toBe(409);
+      expect((res.body as ErrorResponse).error).toBe('UPLOAD_NOT_FOUND');
+    }
+    const stillDraft = await getVideo(ownerToken, draft.slug).expect(200);
+    expect((stillDraft.body as VideoResponse).status).toBe('rascunho');
+
+    // Cancelling an upload that is already gone still succeeds and removes the draft.
+    await request(app.getHttpServer())
+      .delete(`/videos/${draft.id}/upload`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .expect(204);
+    await getVideo(ownerToken, draft.slug).expect(404);
+  });
+
   // 4. DELETE /videos/:id/upload
 
   it('abort-upload-removes-draft', async () => {

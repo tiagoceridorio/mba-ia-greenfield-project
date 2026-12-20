@@ -17,6 +17,7 @@ import queueConfig from '../config/queue.config';
 import storageConfig from '../config/storage.config';
 import videoConfig from '../config/video.config';
 import { QueueModule } from '../queue/queue.module';
+import { MediaNotFoundException } from '../storage/storage.exceptions';
 import { StorageService } from '../storage/storage.service';
 import {
   cleanAllTables,
@@ -186,7 +187,7 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
       await storage.headObject(key);
       return true;
     } catch (error) {
-      if ((error as Error).name === 'NotFound') return false;
+      if (error instanceof MediaNotFoundException) return false;
       throw error;
     }
   }

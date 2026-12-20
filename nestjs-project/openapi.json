@@ -494,6 +494,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [
@@ -573,7 +576,7 @@
             }
           },
           "409": {
-            "description": "INVALID_VIDEO_STATE — video is not in `rascunho` or has no open upload",
+            "description": "INVALID_VIDEO_STATE — video is not in `rascunho` or has no open upload; UPLOAD_NOT_FOUND — the multipart upload no longer exists in the storage (aborted or expired); start a new upload",
             "content": {
               "application/json": {
                 "schema": {
@@ -581,6 +584,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [
@@ -650,7 +656,7 @@
             }
           },
           "409": {
-            "description": "INVALID_VIDEO_STATE — video is not waiting for an upload; UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one",
+            "description": "INVALID_VIDEO_STATE — video is not waiting for an upload (including a concurrent complete or cancel that won); UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one; UPLOAD_NOT_FOUND — the multipart upload no longer exists in the storage (aborted or expired); start a new upload",
             "content": {
               "application/json": {
                 "schema": {
@@ -668,6 +674,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [
@@ -697,7 +706,7 @@
         ],
         "responses": {
           "204": {
-            "description": "Upload cancelled"
+            "description": "Upload cancelled and draft deleted (also when the upload had already expired in the storage)"
           },
           "400": {
             "description": "VALIDATION_ERROR — invalid id",
@@ -738,6 +747,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [
@@ -807,6 +819,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [
@@ -879,6 +894,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [
@@ -951,6 +969,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [
@@ -1023,6 +1044,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
           }
         },
         "security": [

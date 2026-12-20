@@ -2,10 +2,16 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
-import { QueryFailedError, Repository } from 'typeorm';
+import {
+  DataSource,
+  type EntityManager,
+  QueryFailedError,
+  Repository,
+} from 'typeorm';
 import { ChannelsService } from '../channels/channels.service';
 import storageConfig from '../config/storage.config';
 import videoConfig from '../config/video.config';
+import { UploadNotFoundException } from '../storage/storage.exceptions';
 import { StorageService } from '../storage/storage.service';
 import { Video, VideoStatus } from './entities/video.entity';
 import { VideoProcessingQueue } from './queue/video-processing.queue';
@@ -64,6 +70,12 @@ export interface SignedPart {
   expires_in: number;
 }
 
+interface CompleteOutcome {
+  video: Video;
+  /** The stored size differed: the video was moved to `erro`. */
+  sizeMismatch: boolean;
+}
+
 /**
  * Orchestrates the direct-to-storage upload: the API only opens, signs,
  * completes and aborts the multipart upload — no video byte goes through it.
@@ -75,6 +87,7 @@ export class VideosService {
   constructor(
     @InjectRepository(Video)
     private readonly videoRepository: Repository<Video>,
+    private readonly dataSource: DataSource,
     private readonly channelsService: ChannelsService,
     private readonly storageService: StorageService,
     private readonly videoProcessingQueue: VideoProcessingQueue,
@@ -140,6 +153,12 @@ export class VideosService {
       throw new InvalidPartNumberException(partCount);
     }
 
+    // Signing is local; without this an aborted or expired upload would get a
+    // URL that the storage then rejects.
+    await this.storageService.assertMultipartUploadExists(
+      video.original_key,
+      video.upload_id!,
+    );
     const contentLength = this.partSize(video.declared_size_bytes, partNumber);
     const url = await this.storageService.presignUploadPart(
       video.original_key,
@@ -155,63 +174,95 @@ export class VideosService {
     };
   }
 
+  /**
+   * Runs under a row lock (`SELECT … FOR UPDATE`) held until the status is
+   * written, so concurrent completes and aborts of the same video are
+   * serialized: whoever comes second re-reads the status and gets
+   * `INVALID_VIDEO_STATE` instead of a storage `NoSuchUpload`.
+   */
   async completeUpload(userId: string, id: string): Promise<Video> {
-    const video = await this.findUploadingVideo(userId, id);
-    const uploadId = video.upload_id!;
+    const channelId = await this.findOwnerChannelId(userId);
 
-    const parts = await this.storageService.listParts(
-      video.original_key,
-      uploadId,
-    );
-    if (!this.hasEveryPartWithSignedSize(video.declared_size_bytes, parts)) {
-      throw new UploadIncompleteException();
-    }
+    const outcome = await this.dataSource.transaction(
+      async (manager): Promise<CompleteOutcome> => {
+        const video = await this.lockUploadingVideo(manager, channelId, id);
+        const uploadId = video.upload_id!;
 
-    await this.storageService.completeMultipartUpload(
-      video.original_key,
-      uploadId,
-      parts.map(({ partNumber, etag }) => ({ partNumber, etag })),
+        const parts = await this.storageService.listParts(
+          video.original_key,
+          uploadId,
+        );
+        if (
+          !this.hasEveryPartWithSignedSize(video.declared_size_bytes, parts)
+        ) {
+          throw new UploadIncompleteException();
+        }
+
+        await this.storageService.completeMultipartUpload(
+          video.original_key,
+          uploadId,
+          parts.map(({ partNumber, etag }) => ({ partNumber, etag })),
+        );
+
+        const { contentLength } = await this.storageService.headObject(
+          video.original_key,
+        );
+        if (contentLength !== video.declared_size_bytes) {
+          await this.storageService.deleteObject(video.original_key);
+          // Returned, not thrown: throwing here would roll the `erro` back.
+          await manager.update(Video, video.id, {
+            status: VideoStatus.ERRO,
+            failure_reason: VIDEO_FAILURE_REASONS.SIZE_MISMATCH,
+            upload_id: null,
+          });
+          return { video, sizeMismatch: true };
+        }
+
+        Object.assign(video, {
+          status: VideoStatus.PROCESSANDO,
+          upload_id: null,
+          size_bytes: contentLength,
+          processing_started_at: new Date(),
+        });
+        await manager.update(Video, video.id, {
+          status: video.status,
+          upload_id: null,
+          size_bytes: video.size_bytes,
+          processing_started_at: video.processing_started_at,
+        });
+        return { video, sizeMismatch: false };
+      },
     );
 
-    const { contentLength } = await this.storageService.headObject(
-      video.original_key,
-    );
-    if (contentLength !== video.declared_size_bytes) {
-      await this.storageService.deleteObject(video.original_key);
-      await this.videoRepository.update(video.id, {
-        status: VideoStatus.ERRO,
-        failure_reason: VIDEO_FAILURE_REASONS.SIZE_MISMATCH,
-        upload_id: null,
-      });
+    if (outcome.sizeMismatch) {
       throw new UploadSizeMismatchException();
     }
-
-    Object.assign(video, {
-      status: VideoStatus.PROCESSANDO,
-      upload_id: null,
-      size_bytes: contentLength,
-      processing_started_at: new Date(),
-    });
-    // Committed (autocommit) before enqueueing: the worker must find the row
-    // already in `processando`.
-    await this.videoRepository.update(video.id, {
-      status: video.status,
-      upload_id: null,
-      size_bytes: video.size_bytes,
-      processing_started_at: video.processing_started_at,
-    });
-
-    await this.enqueueProcessing(video.id);
-    return video;
+    // Enqueued after the commit: the worker must find the row in `processando`.
+    await this.enqueueProcessing(outcome.video.id);
+    return outcome.video;
   }
 
+  /**
+   * Same row lock as `completeUpload`, so the two never interleave. The
+   * existence check makes an expired upload answer `UPLOAD_NOT_FOUND` on every
+   * storage: MinIO accepts aborting an unknown upload, AWS S3 does not.
+   */
   async abortUpload(userId: string, id: string): Promise<void> {
-    const video = await this.findUploadingVideo(userId, id);
-    await this.storageService.abortMultipartUpload(
-      video.original_key,
-      video.upload_id!,
-    );
-    await this.videoRepository.delete(video.id);
+    const channelId = await this.findOwnerChannelId(userId);
+    await this.dataSource.transaction(async (manager) => {
+      const video = await this.lockUploadingVideo(manager, channelId, id);
+      try {
+        await this.storageService.abortMultipartUpload(
+          video.original_key,
+          video.upload_id!,
+        );
+      } catch (error) {
+        // Cancelling is idempotent for the caller: an upload that already
+        // expired or was aborted leaves nothing to abort, but the draft must go.
+        if (!(error instanceof UploadNotFoundException)) throw error;
+      }
+      await manager.delete(Video, video.id);
+    });
   }
 
   async findBySlugForOwner(userId: string, slug: string): Promise<Video> {
@@ -281,23 +332,40 @@ export class VideosService {
     }
   }
 
-  private async findOwnedVideo(userId: string, id: string): Promise<Video> {
+  private async findOwnerChannelId(userId: string): Promise<string> {
     const channel = await this.channelsService.findByUserId(userId);
     if (!channel) {
       throw new VideoNotFoundException();
     }
-    const video = await this.videoRepository.findOneBy({
-      id,
-      channel_id: channel.id,
-    });
-    if (!video) {
-      throw new VideoNotFoundException();
-    }
-    return video;
+    return channel.id;
   }
 
   private async findUploadingVideo(userId: string, id: string): Promise<Video> {
-    const video = await this.findOwnedVideo(userId, id);
+    const channelId = await this.findOwnerChannelId(userId);
+    const video = await this.videoRepository.findOneBy({
+      id,
+      channel_id: channelId,
+    });
+    return this.assertUploading(video);
+  }
+
+  /** Locks the video row until the transaction ends, then checks its state. */
+  private async lockUploadingVideo(
+    manager: EntityManager,
+    channelId: string,
+    id: string,
+  ): Promise<Video> {
+    const video = await manager.findOne(Video, {
+      where: { id, channel_id: channelId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    return this.assertUploading(video);
+  }
+
+  private assertUploading(video: Video | null): Video {
+    if (!video) {
+      throw new VideoNotFoundException();
+    }
     if (video.status !== VideoStatus.RASCUNHO || !video.upload_id) {
       throw new InvalidVideoStateException();
     }

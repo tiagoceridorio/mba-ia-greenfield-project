@@ -9,6 +9,7 @@ import {
   HeadObjectCommand,
   ListMultipartUploadsCommand,
   ListPartsCommand,
+  type ListPartsCommandOutput,
   PutObjectCommand,
   S3Client,
   S3ServiceException,
@@ -33,6 +34,7 @@ import {
   STORAGE_BUCKET_BOOTSTRAP,
   STORAGE_UPLOAD_FILE_PART_SIZE_BYTES,
 } from './storage.constants';
+import { translateStorageError } from './storage.exceptions';
 
 export interface StoredPart {
   partNumber: number;
@@ -65,6 +67,11 @@ export interface PublicGetOptions {
  * Único ponto de acesso ao object storage. Todas as operações usam o endpoint
  * interno; URLs entregues ao cliente são assinadas pelo endpoint público, e as
  * URLs do worker, pelo interno.
+ *
+ * Erros previsíveis das operações de upload e de objeto viram erros de domínio
+ * (`storage.exceptions.ts`): upload inexistente → `UploadNotFoundException`;
+ * objeto inexistente → `MediaNotFoundException`. Os demais (storage fora do
+ * ar, credencial errada etc.) passam como vieram e seguem como 5xx.
  */
 @Injectable()
 export class StorageService implements OnModuleInit, OnModuleDestroy {
@@ -110,14 +117,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     const parts: StoredPart[] = [];
     let partNumberMarker: string | undefined;
     do {
-      const page = await this.internalClient.send(
-        new ListPartsCommand({
-          Bucket: this.config.bucket,
-          Key: key,
-          UploadId: uploadId,
-          PartNumberMarker: partNumberMarker,
-        }),
-      );
+      const page = await this.sendListParts(key, uploadId, partNumberMarker);
       for (const part of page.Parts ?? []) {
         parts.push({
           partNumber: part.PartNumber ?? 0,
@@ -132,33 +132,56 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return parts;
   }
 
+  /**
+   * Fails with `UploadNotFoundException` when the multipart upload is no
+   * longer open. Signing a URL is local (no storage call), so this is the
+   * only way to know the upload still accepts parts.
+   */
+  async assertMultipartUploadExists(
+    key: string,
+    uploadId: string,
+  ): Promise<void> {
+    await this.sendListParts(key, uploadId, undefined, 1);
+  }
+
   async completeMultipartUpload(
     key: string,
     uploadId: string,
     parts: CompletedPart[],
   ): Promise<void> {
-    await this.internalClient.send(
-      new CompleteMultipartUploadCommand({
-        Bucket: this.config.bucket,
-        Key: key,
-        UploadId: uploadId,
-        MultipartUpload: {
-          Parts: [...parts]
-            .sort((a, b) => a.partNumber - b.partNumber)
-            .map((part) => ({ PartNumber: part.partNumber, ETag: part.etag })),
-        },
-      }),
-    );
+    try {
+      await this.internalClient.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: this.config.bucket,
+          Key: key,
+          UploadId: uploadId,
+          MultipartUpload: {
+            Parts: [...parts]
+              .sort((a, b) => a.partNumber - b.partNumber)
+              .map((part) => ({
+                PartNumber: part.partNumber,
+                ETag: part.etag,
+              })),
+          },
+        }),
+      );
+    } catch (error) {
+      throw translateStorageError(error);
+    }
   }
 
   async abortMultipartUpload(key: string, uploadId: string): Promise<void> {
-    await this.internalClient.send(
-      new AbortMultipartUploadCommand({
-        Bucket: this.config.bucket,
-        Key: key,
-        UploadId: uploadId,
-      }),
-    );
+    try {
+      await this.internalClient.send(
+        new AbortMultipartUploadCommand({
+          Bucket: this.config.bucket,
+          Key: key,
+          UploadId: uploadId,
+        }),
+      );
+    } catch (error) {
+      throw translateStorageError(error);
+    }
   }
 
   /**
@@ -202,13 +225,17 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   async headObject(key: string): Promise<ObjectMetadata> {
-    const result = await this.internalClient.send(
-      new HeadObjectCommand({ Bucket: this.config.bucket, Key: key }),
-    );
-    return {
-      contentLength: result.ContentLength ?? 0,
-      contentType: result.ContentType,
-    };
+    try {
+      const result = await this.internalClient.send(
+        new HeadObjectCommand({ Bucket: this.config.bucket, Key: key }),
+      );
+      return {
+        contentLength: result.ContentLength ?? 0,
+        contentType: result.ContentType,
+      };
+    } catch (error) {
+      throw translateStorageError(error);
+    }
   }
 
   async deleteObject(key: string): Promise<void> {
@@ -312,6 +339,27 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       new GetObjectCommand({ Bucket: this.config.bucket, Key: key }),
       { expiresIn: this.config.internalUrlTtlSeconds },
     );
+  }
+
+  private async sendListParts(
+    key: string,
+    uploadId: string,
+    partNumberMarker: string | undefined,
+    maxParts?: number,
+  ): Promise<ListPartsCommandOutput> {
+    try {
+      return await this.internalClient.send(
+        new ListPartsCommand({
+          Bucket: this.config.bucket,
+          Key: key,
+          UploadId: uploadId,
+          PartNumberMarker: partNumberMarker,
+          MaxParts: maxParts,
+        }),
+      );
+    } catch (error) {
+      throw translateStorageError(error);
+    }
   }
 
   private buildClient(endpoint: string): S3Client {

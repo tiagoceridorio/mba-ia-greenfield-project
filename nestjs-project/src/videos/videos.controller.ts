@@ -19,6 +19,7 @@ import {
   ApiTags,
   getSchemaPath,
 } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import type { JwtPayload } from '../auth/auth.types';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { ApiErrorEnvelope } from '../common/openapi/api-error-envelope.dto';
@@ -30,6 +31,7 @@ import { VideoStatusDto } from './dto/video-status.dto';
 import { VideoUploadSessionDto } from './dto/video-upload-session.dto';
 import { VideoDto } from './dto/video.dto';
 import { VideoMediaService } from './video-media.service';
+import { VIDEOS_THROTTLE } from './videos.constants';
 import { VideosService } from './videos.service';
 
 /** Error response documented with the shared envelope. */
@@ -46,6 +48,8 @@ const VIDEO_NOT_FOUND_DESCRIPTION =
   'VIDEO_NOT_FOUND — video does not exist or belongs to another channel';
 const INVALID_VIDEO_STATE_DESCRIPTION =
   'INVALID_VIDEO_STATE — video is not in `rascunho` or has no open upload';
+const UPLOAD_NOT_FOUND_DESCRIPTION =
+  'UPLOAD_NOT_FOUND — the multipart upload no longer exists in the storage (aborted or expired); start a new upload';
 const SLUG_VALIDATION_DESCRIPTION =
   'VALIDATION_ERROR — slug out of the expected format';
 const VIDEO_NOT_READY_DESCRIPTION =
@@ -55,6 +59,13 @@ const MEDIA_REDIRECT_DESCRIPTION =
 
 @ApiTags('videos')
 @ApiBearerAuth('access-token')
+@ApiResponse({
+  status: 429,
+  description: `Too Many Requests — more than ${VIDEOS_THROTTLE.LIMIT} requests to the same route within ${VIDEOS_THROTTLE.TTL_MS / 1000} s from the same client`,
+})
+@Throttle({
+  default: { limit: VIDEOS_THROTTLE.LIMIT, ttl: VIDEOS_THROTTLE.TTL_MS },
+})
 @Controller('videos')
 export class VideosController {
   constructor(
@@ -106,7 +117,10 @@ export class VideosController {
   )
   @ApiErrorResponse(401, UNAUTHORIZED_DESCRIPTION)
   @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)
-  @ApiErrorResponse(409, INVALID_VIDEO_STATE_DESCRIPTION)
+  @ApiErrorResponse(
+    409,
+    `${INVALID_VIDEO_STATE_DESCRIPTION}; ${UPLOAD_NOT_FOUND_DESCRIPTION}`,
+  )
   async signPart(
     @CurrentUser() user: JwtPayload,
     @Param('id', ParseUUIDPipe) id: string,
@@ -132,7 +146,7 @@ export class VideosController {
   @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)
   @ApiErrorResponse(
     409,
-    'INVALID_VIDEO_STATE — video is not waiting for an upload; UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one',
+    `INVALID_VIDEO_STATE — video is not waiting for an upload (including a concurrent complete or cancel that won); UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one; ${UPLOAD_NOT_FOUND_DESCRIPTION}`,
   )
   @ApiErrorResponse(
     422,
@@ -152,7 +166,11 @@ export class VideosController {
     summary: 'Cancel the upload',
     description: 'Aborts the multipart upload and removes the draft.',
   })
-  @ApiResponse({ status: 204, description: 'Upload cancelled' })
+  @ApiResponse({
+    status: 204,
+    description:
+      'Upload cancelled and draft deleted (also when the upload had already expired in the storage)',
+  })
   @ApiErrorResponse(400, 'VALIDATION_ERROR — invalid id')
   @ApiErrorResponse(401, UNAUTHORIZED_DESCRIPTION)
   @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)

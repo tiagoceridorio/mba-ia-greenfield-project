@@ -1,3 +1,13 @@
+/**
+ * Rate limit of every `/videos` route, per client and per route (the throttler
+ * keys by controller, handler and client). A 10 GB upload signs 160 parts of
+ * 64 MiB in a row, far above the global 10/min that protects the auth routes.
+ */
+export const VIDEOS_THROTTLE = {
+  LIMIT: 600,
+  TTL_MS: 60_000,
+} as const;
+
 /** Every object of a video lives under `videos/{id}/`. */
 export const VIDEO_STORAGE_PREFIX = 'videos/';
 

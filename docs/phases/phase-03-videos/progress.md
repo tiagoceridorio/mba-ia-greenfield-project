@@ -209,3 +209,53 @@
   - **Correção na revisão do SI-03.10 (dist compartilhado):** `nestjs-api` e `video-worker` rodavam `nest start --watch` sobre o mesmo `dist/`, com `deleteOutDir: true`. A recompilação de um apagava a saída do outro, e o log do worker mostrou uma queda real (`npm error command sh -c nest start --watch --entryFile worker`). O worker de desenvolvimento passou a compilar para `dist-worker/` (`tsconfig.worker.json`, `start:worker:dev --path tsconfig.worker.json`), que entrou no `.gitignore` e no exclude do `tsconfig.build.json`. O `start:worker` de produção continua `node dist/worker`, a partir de um build único. Verificado: `npm run build` no `nestjs-api` não derruba mais o worker (que segue `listening on queue "video-processing"`). Suíte com 300 testes, e2e com 59, tsc e lint verdes.
 
   - **Correção na revisão do SI-03.13 (logs do worker):** o worker só registrava a conexão e as falhas ao marcar `erro`, então um processamento bem-sucedido não aparecia em `docker compose logs video-worker`. O `VideoProcessingConsumer` ganhou os eventos `active` («processing started (attempt N)») e `completed` («processing finished»). O `failed` passou a avisar com o motivo («marked as erro (REASON)») ou que vai tentar de novo («will retry»). Entraram 3 testes unitários. Verificado no e2e do fluxo completo: o log do container mostra um vídeo indo de started a finished, e o ilegível como `marked as erro (PROBE_FAILED)`. Suíte com 352 testes, e2e com 66 (terminou sem `--forceExit`), tsc e lint verdes.
+
+### Correções da revisão — throttle, concorrência no complete e erros do storage
+- **Status:** completed
+- **Tests:** conferido em 20/12/2026 no container. `npm test -- --forceExit`: 50 suítes, 372 testes. `npm run test:e2e`: 7 suítes, 71 testes, com o `video-worker` no ar. O fluxo completo foi repetido depois de `docker compose restart video-worker` e passou. `npx tsc --noEmit` terminou com exit 0. `npx eslint '{src,apps,libs,test}/**/*.ts'` não deu erros nem avisos. `openapi.json` re-exportado com `npm run openapi:export`.
+- **A) Throttle (crítico, achado no teste manual):**
+  - **O que mudou:** o `VideosController` ganhou `@Throttle({ default: { limit: 600, ttl: 60000 } })` no nível da classe. Os valores ficam em `VIDEOS_THROTTLE` (`src/videos/videos.constants.ts`). O `ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }])` do `AuthModule` não mudou e continua valendo para `/auth/*` e para as outras rotas.
+  - **Por quê:** o limite global de 10 por minuto valia para todas as rotas. Um upload de 10 GB precisa de 160 chamadas a `part-urls`, e a 11ª recebia 429.
+  - **Escopo do limite:** o throttler conta por classe, por handler e por IP do cliente, conforme a documentação do `@nestjs/throttler` 6.5 conferida no Context7. Assim, os 600 valem por rota: um upload de 10 GB usa 160 em `part-urls` e não consome o limite de `stream` nem o de `thumbnail`.
+  - **Teste novo, `test/videos-throttle.e2e-spec.ts`:** usa o `ThrottlerGuard` real (`AppModule` → `APP_GUARD`), sem override.
+    - Assina as partes 1 a 600 de um rascunho de 10 GB seguidas, e todas respondem 201. As 161 primeiras já cobrem o upload de 10 GB com partes de 64 MiB. A 601ª responde 429, o que prova que o limite existe.
+    - `POST /auth/forgot-password` responde 204 dez vezes e 429 na 11ª.
+    - O `openapi.json` documenta o 429.
+  - **O teste pega a regressão:** sem o `@Throttle`, ele falhou (151 respostas 429 dentro das 161 primeiras). Depois o decorator foi restaurado.
+  - **Por que os e2e anteriores não pegaram:** cada `beforeEach` limpava o storage do throttler, e nenhum teste fazia mais de 10 chamadas na mesma rota.
+  - **Contrato:** todas as rotas `/videos` documentam `429`. O corpo é o padrão do throttler (`{ statusCode, message }`) e não o envelope de erro, por isso o `@ApiResponse` não tem `schema`.
+- **B) Concorrência no complete (crítico, Codex):**
+  - **O que mudou:** `completeUpload` e `abortUpload` rodam em `dataSource.transaction`. A primeira leitura é `manager.findOne(Video, { where: { id, channel_id }, lock: { mode: 'pessimistic_write' } })`, que gera um `SELECT … FOR UPDATE` (sintaxe do TypeORM 0.3.28 conferida no Context7). O status é relido dentro do lock, e o lock só é liberado no commit.
+  - **Por quê:** antes, dois `complete` simultâneos, ou `complete` contra `DELETE`, liam o vídeo como rascunho. O segundo caía em `NoSuchUpload` e a API respondia 500.
+  - **Resultado:** quem chega depois do vencedor recebe o `409 INVALID_VIDEO_STATE` que o projeto já usava. Se o `DELETE` venceu, a linha não existe mais e a resposta é `404 VIDEO_NOT_FOUND`.
+  - **Size mismatch:** o caminho `UPLOAD_SIZE_MISMATCH` passou a devolver um resultado da transação em vez de lançar dentro dela. Lançar ali faria o rollback do `erro` / `SIZE_MISMATCH`. A exceção é lançada depois do commit.
+  - **Enfileiramento:** continua depois do commit, e uma falha no enqueue continua sem ser propagada (TD-08).
+  - **Testes de integração (Postgres, MinIO e Valkey reais):**
+    - Dois `completeUpload` em `Promise.allSettled`: exatamente um é cumprido e o outro rejeita com `InvalidVideoStateException`. O vídeo fica em `processando` com o tamanho certo, o objeto no storage tem o tamanho enviado, não sobra multipart pendente e a fila tem um único job do vídeo.
+    - `complete` contra `abort`: um vence e o outro recebe um erro de domínio, nunca 500.
+    - A suíte foi rodada 3 vezes seguidas e passou nas 3.
+  - **E2E (`videos.e2e-spec.ts`):** dois `POST …/upload/complete` simultâneos respondem exatamente `[200, 409]`, com `INVALID_VIDEO_STATE`.
+  - **Teste unitário:** confere o `lock: { mode: 'pessimistic_write' }`, o enqueue depois do commit e o `erro` gravado antes do throw.
+  - **Sweeper:** não usa o lock. O `DELETE` de rascunhos já filtra `status = 'rascunho'`, e no Postgres esse `DELETE` espera o lock do complete e reavalia o filtro depois do commit. Se o sweeper abortar o multipart no meio de um complete, o complete passa a responder `409 UPLOAD_NOT_FOUND` (item C) em vez de 500.
+  - **Custo:** o lock fica aberto durante `ListParts` + `CompleteMultipartUpload` + `HeadObject`, e uma segunda requisição concorrente segura uma conexão do pool enquanto espera.
+- **C) Erros do S3/MinIO virando 500 (médio, Codex):**
+  - **O que mudou:** novo `src/storage/storage.exceptions.ts`, com `UploadNotFoundException` (`409 UPLOAD_NOT_FOUND`), `MediaNotFoundException` (`404 MEDIA_NOT_FOUND`) e `translateStorageError`. A função traduz `NoSuchUpload` em `UploadNotFoundException`, e `NoSuchKey` ou `NotFound` em `MediaNotFoundException`. Os demais erros, como indisponibilidade, `AccessDenied` ou erro de rede, passam sem mudança e continuam 5xx.
+  - **Onde se aplica:** no `StorageService`, em `listParts`, `completeMultipartUpload`, `abortMultipartUpload` e `headObject`. O `ensureBucket` continua tratando o 404 do bucket do jeito anterior.
+  - **Por quê:** antes, um upload expirado ou abortado por fora fazia `complete`, `part-urls` ou `DELETE` responderem 500.
+  - **`part-urls`:** assinar a URL é uma operação local e não consulta o storage. Por isso entrou `StorageService.assertMultipartUploadExists`, um `ListParts` com `MaxParts: 1`, antes de assinar. Isso soma uma chamada ao storage por parte.
+  - **`DELETE …/upload` (divergência entre storages):** o teste mostrou que o MinIO responde 204 quando se aborta um upload inexistente, sem erro. O S3 da AWS responde `NoSuchUpload`. Para o DELETE responder `409 UPLOAD_NOT_FOUND` nos dois, o `abortUpload` chama `assertMultipartUploadExists` antes de abortar. O rascunho fica, e o sweeper remove depois que ele passa do prazo (`VIDEO_STALE_UPLOAD_HOURS`).
+  - **Ponto a reavaliar:** responder 204 e apagar o rascunho talvez fosse mais útil para quem só quer cancelar. Segui o pedido (409).
+  - **`MEDIA_NOT_FOUND`:** nenhuma rota HTTP atual chega a esse erro na prática. As rotas de mídia só assinam a URL, e um objeto ausente aparece como 404 do próprio storage depois do redirect, nunca como 500 da API. O único `HEAD` da API acontece no `complete`, logo depois de fechar o multipart. Por isso o 404 não entrou no OpenAPI das rotas.
+  - **Worker:** com essa mudança, `headObject` de um objeto ausente lança `MediaNotFoundException`, que continua sendo um erro transitório. A classificação do consumer não muda. O helper `objectExists` de `video-processing.service.integration-spec.ts` passou a reconhecer a nova exceção.
+  - **Testes:**
+    - Unitário em `storage.exceptions.spec.ts`: `NoSuchUpload`, `NoSuchKey` e `NotFound` são traduzidos. `ServiceUnavailable` (503), `InternalError` (500), `AccessDenied` (403) e `ECONNREFUSED` passam sem mudança.
+    - Integração em `storage.service.integration-spec.ts`, com MinIO real e multipart abortado direto pelo `S3Client`: `listParts`, `assertMultipartUploadExists` e `completeMultipartUpload` lançam `UploadNotFoundException`. `headObject` de uma chave inexistente lança `MEDIA_NOT_FOUND`. O abort idempotente do MinIO ficou registrado num teste.
+    - Integração em `videos.service.integration-spec.ts`: com o multipart abortado direto no storage, `complete`, `part-urls` e `abort` lançam `UploadNotFoundException`, o vídeo segue em `rascunho` e nenhum job é criado.
+    - E2E: as três rotas respondem `409` com `error: "UPLOAD_NOT_FOUND"`, não 500.
+- **Nota de contrato (Error Catalog / API Contracts, registrada só aqui, como pedido):**
+  - Novos códigos: `UPLOAD_NOT_FOUND`, 409, em `POST /videos/:id/part-urls`, `POST /videos/:id/upload/complete` e `DELETE /videos/:id/upload`, quando o multipart não existe mais no storage. `MEDIA_NOT_FOUND`, 404, quando um objeto de mídia lido pela API está ausente.
+  - Novo status: `429 Too Many Requests` em todas as rotas `/videos`, acima de 600 requisições por 60 s por cliente e por rota.
+  - `INVALID_VIDEO_STATE` (409) passa a ser também a resposta de quem perde um `complete` ou `DELETE` concorrente.
+  - Atualizados: `nestjs-project/CLAUDE.md` (seção "Videos") e `openapi.json`.
+
+  - **Ajuste na revisão (cancelamento idempotente):** decidido na revisão que `DELETE /videos/:id/upload` não responde mais `409 UPLOAD_NOT_FOUND`. Quem cancela só quer desistir, então se o multipart já sumiu do storage (expirou ou foi abortado) o rascunho é apagado e a resposta é `204`. Isso também deixa MinIO e S3 da AWS com o mesmo comportamento. Outros erros do storage mantêm o rascunho e são repassados. `abortUpload` deixou de chamar `assertMultipartUploadExists`. Testes: unitário (upload sumido → apaga; outro erro → mantém), integração (cancelar com upload abortado apaga o rascunho) e e2e (204 e depois 404 no GET). `complete` e `part-urls` continuam com `409 UPLOAD_NOT_FOUND`. OpenAPI e `nestjs-project/CLAUDE.md` atualizados.
