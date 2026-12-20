@@ -21,7 +21,6 @@ interface ValidatedEnv {
   QUEUE_HOST: string;
   QUEUE_PORT: number;
   QUEUE_PREFIX: string;
-  VIDEO_MAX_SIZE_BYTES: number;
   VIDEO_PART_SIZE_BYTES: number;
   VIDEO_PROCESSING_TIMEOUT_MS: number;
   VIDEO_PROCESSING_ATTEMPTS: number;
@@ -117,7 +116,6 @@ describe('envValidationSchema — storage, queue and video keys', () => {
       const { value, error } = validate({});
 
       expect(error).toBeUndefined();
-      expect(value.VIDEO_MAX_SIZE_BYTES).toBe(10737418240);
       expect(value.VIDEO_PART_SIZE_BYTES).toBe(67108864);
       expect(value.VIDEO_PROCESSING_TIMEOUT_MS).toBe(7200000);
       expect(value.VIDEO_PROCESSING_ATTEMPTS).toBe(3);
@@ -171,43 +169,26 @@ describe('envValidationSchema — storage, queue and video keys', () => {
   });
 
   describe('multipart part size', () => {
-    it('should reject a 1 MiB part size for the 10 GiB limit', () => {
-      const { error } = validate({
-        VIDEO_PART_SIZE_BYTES: '1048576',
-        VIDEO_MAX_SIZE_BYTES: '10737418240',
-      });
+    it('should reject a 1 MiB part size (below the 5 MiB S3 minimum)', () => {
+      const { error } = validate({ VIDEO_PART_SIZE_BYTES: '1048576' });
 
       expect(error).toBeDefined();
       expect(error!.message).toContain('VIDEO_PART_SIZE_BYTES');
     });
 
-    it('should reject a part size below 5 MiB even when the part count fits', () => {
-      const { error } = validate({
-        VIDEO_PART_SIZE_BYTES: '1048576',
-        VIDEO_MAX_SIZE_BYTES: '104857600',
-      });
-
-      expect(error).toBeDefined();
-      expect(error!.message).toContain('VIDEO_PART_SIZE_BYTES');
-    });
-
-    it('should reject a combination that needs more than 10000 parts', () => {
-      const { error } = validate({
-        VIDEO_PART_SIZE_BYTES: '5242880',
-        VIDEO_MAX_SIZE_BYTES: String(5242880 * 10000 + 1),
-      });
-
-      expect(error).toBeDefined();
-      expect(error!.message).toContain('10000 parts');
-    });
-
-    it('should accept exactly 10000 parts', () => {
-      const { error } = validate({
-        VIDEO_PART_SIZE_BYTES: '5242880',
-        VIDEO_MAX_SIZE_BYTES: String(5242880 * 10000),
-      });
+    it('should accept the 5 MiB minimum part size for the fixed 10 GiB ceiling', () => {
+      const { error } = validate({ VIDEO_PART_SIZE_BYTES: '5242880' });
 
       expect(error).toBeUndefined();
+    });
+  });
+
+  describe('upload size ceiling', () => {
+    it('should not expose VIDEO_MAX_SIZE_BYTES: the 10 GiB ceiling is a fixed constant', () => {
+      const { value, error } = validate({});
+
+      expect(error).toBeUndefined();
+      expect(value).not.toHaveProperty('VIDEO_MAX_SIZE_BYTES');
     });
   });
 });

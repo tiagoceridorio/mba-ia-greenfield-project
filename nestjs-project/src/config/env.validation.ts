@@ -1,11 +1,11 @@
 import * as Joi from 'joi';
+import { VIDEO_MAX_SIZE_BYTES } from '../videos/videos.constants';
 
 const MIN_PART_SIZE_BYTES = 5 * 1024 * 1024;
 const MAX_MULTIPART_PARTS = 10000;
 
 interface VideoEnvLimits {
   STORAGE_INTERNAL_URL_TTL_SECONDS: number;
-  VIDEO_MAX_SIZE_BYTES: number;
   VIDEO_PART_SIZE_BYTES: number;
   VIDEO_PROCESSING_TIMEOUT_MS: number;
 }
@@ -23,12 +23,15 @@ const validateVideoLimits: Joi.CustomValidator<VideoEnvLimits> = (
         '"VIDEO_PROCESSING_TIMEOUT_MS" must be lower than "STORAGE_INTERNAL_URL_TTL_SECONDS" * 1000',
     });
   }
+  // The ceiling is the fixed VIDEO_MAX_SIZE_BYTES (10 GiB); only the part size
+  // comes from the environment. With the 5 MiB minimum part this needs 2048
+  // parts, so the rule guards future changes to either constant.
   if (
-    Math.ceil(value.VIDEO_MAX_SIZE_BYTES / value.VIDEO_PART_SIZE_BYTES) >
+    Math.ceil(VIDEO_MAX_SIZE_BYTES / value.VIDEO_PART_SIZE_BYTES) >
     MAX_MULTIPART_PARTS
   ) {
     return helpers.message({
-      custom: `"VIDEO_MAX_SIZE_BYTES" / "VIDEO_PART_SIZE_BYTES" must not exceed ${MAX_MULTIPART_PARTS} parts`,
+      custom: `"VIDEO_PART_SIZE_BYTES" must split ${VIDEO_MAX_SIZE_BYTES} bytes into at most ${MAX_MULTIPART_PARTS} parts`,
     });
   }
   return value;
@@ -72,7 +75,6 @@ export const envValidationSchema = Joi.object({
   QUEUE_HOST: Joi.string().default('valkey'),
   QUEUE_PORT: Joi.number().port().default(6379),
   QUEUE_PREFIX: Joi.string().default('streamtube'),
-  VIDEO_MAX_SIZE_BYTES: Joi.number().integer().positive().default(10737418240),
   VIDEO_PART_SIZE_BYTES: Joi.number()
     .integer()
     .min(MIN_PART_SIZE_BYTES)

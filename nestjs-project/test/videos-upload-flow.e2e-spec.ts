@@ -2,11 +2,13 @@ import { getQueueToken } from '@nestjs/bullmq';
 import type { ConfigType } from '@nestjs/config';
 import type { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
+import { parse } from 'dotenv';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 import storageConfig from '../src/config/storage.config';
 import { StorageService } from '../src/storage/storage.service';
-import { cleanAllTables } from '../src/test/create-test-data-source';
 import { VideoStatus } from '../src/videos/entities/video.entity';
 import { VIDEO_PROCESSING_QUEUE } from '../src/videos/queue/video-queue.constants';
 import {
@@ -29,11 +31,31 @@ import type {
 
 /**
  * Full flow against the Compose infrastructure: the jobs are processed by the
- * running `video-worker` container (phase-03-videos/TD-15 C). The suite uses
- * the same database, bucket and queue prefix as that container (all from
- * `.env`), so it never obliterates the shared queues: it removes only its own
- * jobs, objects and rows.
+ * running `video-worker` container (phase-03-videos/TD-15 C). It is the only
+ * suite on the development resources — database, bucket and queue prefix that
+ * the container reads from `.env` — instead of the test ones set by
+ * `src/test/setup-test-env.ts`. Those resources hold development data, so the
+ * suite never wipes tables or queues: it creates its own user and, in
+ * `afterAll`, removes only its own videos, objects, multiparts, jobs, channel,
+ * user and tokens.
  */
+const WORKER_RESOURCE_KEYS = ['DB_NAME', 'STORAGE_BUCKET', 'QUEUE_PREFIX'];
+
+/**
+ * Points the API at the resources the `video-worker` container uses: the
+ * values of `.env`, or the config defaults when a key is absent there.
+ */
+function useWorkerResources(): void {
+  const workerEnv = parse(readFileSync(join(__dirname, '..', '.env')));
+  for (const key of WORKER_RESOURCE_KEYS) {
+    if (workerEnv[key] === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = workerEnv[key];
+    }
+  }
+}
+
 const PROCESSING_DEADLINE_MS = 120_000;
 const POLL_INTERVAL_MS = 1_000;
 const MAX_API_BODY_BYTES = 1024;
@@ -55,6 +77,7 @@ describe('Video upload flow with the worker container (e2e)', () => {
   let processingQueue: Queue;
   let storageOrigin: string;
   let token: string;
+  const email = `flow_${randomUUID()}@example.com`;
   let mp4Fixture: VideoFixture;
   let unreadableFixture: VideoFixture;
   const createdVideoIds: string[] = [];
@@ -153,7 +176,36 @@ describe('Video upload flow with the worker container (e2e)', () => {
     };
   }
 
+  /** Deletes only the rows of this suite's user, children first. */
+  async function removeOwnRows(): Promise<void> {
+    await dataSource.transaction(async (manager) => {
+      const users = await manager.query<{ id: string }[]>(
+        'SELECT "id" FROM "users" WHERE "email" = $1',
+        [email],
+      );
+      for (const { id: userId } of users) {
+        await manager.query(
+          'DELETE FROM "videos" WHERE "channel_id" IN (SELECT "id" FROM "channels" WHERE "user_id" = $1)',
+          [userId],
+        );
+        await manager.query(
+          'DELETE FROM "refresh_tokens" WHERE "user_id" = $1',
+          [userId],
+        );
+        await manager.query(
+          'DELETE FROM "verification_tokens" WHERE "user_id" = $1',
+          [userId],
+        );
+        await manager.query('DELETE FROM "channels" WHERE "user_id" = $1', [
+          userId,
+        ]);
+        await manager.query('DELETE FROM "users" WHERE "id" = $1', [userId]);
+      }
+    });
+  }
+
   beforeAll(async () => {
+    useWorkerResources();
     [mp4Fixture, unreadableFixture] = await Promise.all([
       createMp4Fixture(),
       createUnreadableFixture(UNREADABLE_FIXTURE_BYTES),
@@ -175,8 +227,7 @@ describe('Video upload flow with the worker container (e2e)', () => {
       );
     }
 
-    await cleanAllTables(dataSource);
-    token = await e2e.createConfirmedUser(`flow_${randomUUID()}@example.com`);
+    token = await e2e.createConfirmedUser(email);
   }, 60_000);
 
   afterAll(async () => {
@@ -201,7 +252,7 @@ describe('Video upload flow with the worker container (e2e)', () => {
       await processingQueue?.remove(id);
     }
     if (dataSource) {
-      await cleanAllTables(dataSource);
+      await removeOwnRows();
     }
     await e2e?.close();
     await mp4Fixture?.remove();

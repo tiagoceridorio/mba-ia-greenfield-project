@@ -11,6 +11,7 @@ import {
   type ValueTransformer,
 } from 'typeorm';
 import { Channel } from '../../channels/entities/channel.entity';
+import { VIDEO_MAX_SIZE_BYTES } from '../videos.constants';
 
 export enum VideoStatus {
   RASCUNHO = 'rascunho',
@@ -18,9 +19,6 @@ export enum VideoStatus {
   PRONTO = 'pronto',
   ERRO = 'erro',
 }
-
-/** 10GB, the upload ceiling. */
-export const MAX_VIDEO_SIZE_BYTES = 10737418240;
 
 /**
  * The `pg` driver returns `bigint` as `string` to avoid precision loss. Sizes
@@ -34,7 +32,7 @@ const bigintToNumber: ValueTransformer = {
 @Entity('videos')
 @Check(
   'CHK_videos_declared_size_bytes',
-  `"declared_size_bytes" > 0 AND "declared_size_bytes" <= ${MAX_VIDEO_SIZE_BYTES}`,
+  `"declared_size_bytes" > 0 AND "declared_size_bytes" <= ${VIDEO_MAX_SIZE_BYTES}`,
 )
 @Index('IDX_videos_status_processing_started_at', [
   'status',

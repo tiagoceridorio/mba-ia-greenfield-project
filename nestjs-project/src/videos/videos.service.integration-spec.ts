@@ -17,11 +17,7 @@ import {
   createTestDataSource,
 } from '../test/create-test-data-source';
 import { User } from '../users/entities/user.entity';
-import {
-  MAX_VIDEO_SIZE_BYTES,
-  Video,
-  VideoStatus,
-} from './entities/video.entity';
+import { Video, VideoStatus } from './entities/video.entity';
 import {
   type ProcessVideoJobData,
   VIDEO_MAINTENANCE_QUEUE,
@@ -34,6 +30,7 @@ import {
   UploadIncompleteException,
   VideoNotFoundException,
 } from './videos.exceptions';
+import { VIDEO_MAX_SIZE_BYTES } from './videos.constants';
 import { VideosModule } from './videos.module';
 import { VideosService } from './videos.service';
 
@@ -160,7 +157,7 @@ describe('VideosService (integration — Postgres, MinIO, Valkey)', () => {
     it('should persist a 10GB draft with an open multipart upload', async () => {
       const owner = await createOwner();
 
-      const draft = await createDraft(owner.id, MAX_VIDEO_SIZE_BYTES);
+      const draft = await createDraft(owner.id, VIDEO_MAX_SIZE_BYTES);
 
       expect(draft.part_count).toBe(160);
       expect(draft.status).toBe(VideoStatus.RASCUNHO);
@@ -169,7 +166,7 @@ describe('VideosService (integration — Postgres, MinIO, Valkey)', () => {
       expect(stored.slug).toMatch(/^[A-Za-z0-9_-]{11}$/);
       expect(stored.slug).toBe(draft.slug);
       expect(stored.upload_id).toEqual(expect.any(String));
-      expect(stored.declared_size_bytes).toBe(MAX_VIDEO_SIZE_BYTES);
+      expect(stored.declared_size_bytes).toBe(VIDEO_MAX_SIZE_BYTES);
       expect(stored.original_key).toBe(`videos/${draft.id}/original`);
 
       const uploads = await pendingUploadsOf(draft.id);

@@ -8,14 +8,11 @@ import { FfmpegService } from '../ffmpeg/ffmpeg.service';
 import { ProbeParseError, type ProbeResult } from '../ffmpeg/ffprobe-parser';
 import { ProcessFailedError } from '../ffmpeg/process-runner';
 import { StorageService } from '../storage/storage.service';
-import {
-  MAX_VIDEO_SIZE_BYTES,
-  Video,
-  VideoStatus,
-} from '../videos/entities/video.entity';
+import { Video, VideoStatus } from '../videos/entities/video.entity';
 import {
   playbackObjectKey,
   thumbnailObjectKey,
+  VIDEO_MAX_SIZE_BYTES,
 } from '../videos/videos.constants';
 import {
   isPlaybackCompatible,
@@ -118,7 +115,7 @@ export class VideoProcessingService {
     const scratch = await this.scratchDirectory.create(videoId, token);
     try {
       const head = await this.storage.headObject(originalKey, signal);
-      if (head.contentLength > MAX_VIDEO_SIZE_BYTES) {
+      if (head.contentLength > VIDEO_MAX_SIZE_BYTES) {
         throw new VideoProcessingFailure(
           VIDEO_PROCESSING_FAILURE_REASONS.SIZE_EXCEEDED,
         );

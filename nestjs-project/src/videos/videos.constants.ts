@@ -1,4 +1,12 @@
 /**
+ * Upload ceiling: 10 GiB, fixed by the challenge requirement ("até 10GB") and
+ * not configurable. Used by the DTO, by the 10000-part rule of the part size
+ * (`env.validation.ts`) and by the worker; the `CreateVideos` migration also
+ * enforces it in the database with `CHK_videos_declared_size_bytes`.
+ */
+export const VIDEO_MAX_SIZE_BYTES = 10737418240;
+
+/**
  * Rate limit of every `/videos` route, per client and per route (the throttler
  * keys by controller, handler and client). A 10 GB upload signs 160 parts of
  * 64 MiB in a row, far above the global 10/min that protects the auth routes.

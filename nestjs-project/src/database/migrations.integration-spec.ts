@@ -8,7 +8,10 @@ import { CreateUsersAndChannels1775687773260 } from './migrations/1775687773260-
 import { CreateAuthTokens1777579850478 } from './migrations/1777579850478-CreateAuthTokens';
 import { CreateVideos1797797175786 } from './migrations/1797797175786-CreateVideos';
 import { AddVideoProcessingToken1797802495294 } from './migrations/1797802495294-AddVideoProcessingToken';
-import { createTestDataSource } from '../test/create-test-data-source';
+import {
+  assertTestDatabase,
+  createTestDataSource,
+} from '../test/create-test-data-source';
 
 const MANAGED_TABLES = [
   'users',
@@ -35,6 +38,8 @@ describe('Database migrations (integration)', () => {
       },
     );
 
+    // This suite drops every table: only ever on the dedicated test database.
+    assertTestDatabase(dataSource);
     await dataSource.initialize();
 
     // Drops run one at a time: a single pg client does not run queries in
@@ -57,7 +62,7 @@ describe('Database migrations (integration)', () => {
 
   afterAll(async () => {
     // The last tests undo the video migrations, leaving `videos` missing.
-    // Re-apply so the shared DB is fully migrated when subsequent suites run.
+    // Re-apply so the test DB is fully migrated when subsequent suites run.
     await dataSource.runMigrations();
     await dataSource.destroy();
   });

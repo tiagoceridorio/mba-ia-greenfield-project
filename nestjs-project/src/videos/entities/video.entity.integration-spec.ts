@@ -8,7 +8,8 @@ import {
   createTestDataSource,
 } from '../../test/create-test-data-source';
 import { User } from '../../users/entities/user.entity';
-import { MAX_VIDEO_SIZE_BYTES, Video, VideoStatus } from './video.entity';
+import { VIDEO_MAX_SIZE_BYTES } from '../videos.constants';
+import { Video, VideoStatus } from './video.entity';
 
 const ALL_ENTITIES = [User, Channel, RefreshToken, VerificationToken, Video];
 
@@ -133,7 +134,7 @@ describe('Video entity (integration)', () => {
 
     await expectPgError(
       videoRepository.save(
-        buildVideo(channel, { declared_size_bytes: MAX_VIDEO_SIZE_BYTES + 1 }),
+        buildVideo(channel, { declared_size_bytes: VIDEO_MAX_SIZE_BYTES + 1 }),
       ),
       PG_CHECK_VIOLATION,
     );
@@ -152,8 +153,8 @@ describe('Video entity (integration)', () => {
     const channel = await createChannel();
     const saved = await videoRepository.save(
       buildVideo(channel, {
-        declared_size_bytes: MAX_VIDEO_SIZE_BYTES,
-        size_bytes: MAX_VIDEO_SIZE_BYTES,
+        declared_size_bytes: VIDEO_MAX_SIZE_BYTES,
+        size_bytes: VIDEO_MAX_SIZE_BYTES,
       }),
     );
 

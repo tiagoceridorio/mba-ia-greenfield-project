@@ -25,6 +25,7 @@ import {
   VIDEO_MAINTENANCE_QUEUE,
   VIDEO_PROCESSING_QUEUE,
 } from '../src/videos/queue/video-queue.constants';
+import { VIDEO_MAX_SIZE_BYTES } from '../src/videos/videos.constants';
 import type { ErrorResponse, LoginResponse } from './types/auth-responses';
 import type {
   PartUrlResponse,
@@ -33,7 +34,6 @@ import type {
   VideoUploadSessionResponse,
 } from './types/video-responses';
 
-const MAX_VIDEO_BYTES = 10737418240;
 /** One part only (below the configured part size), so a single PUT completes it. */
 const SMALL_VIDEO_BYTES = 1048576;
 const SLUG_REGEX = /^[A-Za-z0-9_-]{11}$/;
@@ -211,7 +211,7 @@ describe('Videos upload & read (e2e)', () => {
       .set('Authorization', `Bearer ${ownerToken}`)
       .send({
         filename: 'aula.mp4',
-        size_bytes: MAX_VIDEO_BYTES,
+        size_bytes: VIDEO_MAX_SIZE_BYTES,
         mime_type: 'video/mp4',
       })
       .expect(201);
@@ -223,7 +223,7 @@ describe('Videos upload & read (e2e)', () => {
     expect(body).toMatchObject({
       status: 'rascunho',
       part_size: partSize,
-      part_count: Math.ceil(MAX_VIDEO_BYTES / partSize),
+      part_count: Math.ceil(VIDEO_MAX_SIZE_BYTES / partSize),
     });
 
     const row = await dataSource
@@ -239,7 +239,7 @@ describe('Videos upload & read (e2e)', () => {
       .set('Authorization', `Bearer ${ownerToken}`)
       .send({
         filename: 'aula.mp4',
-        size_bytes: MAX_VIDEO_BYTES + 1,
+        size_bytes: VIDEO_MAX_SIZE_BYTES + 1,
         mime_type: 'video/mp4',
       })
       .expect(400);
@@ -271,7 +271,7 @@ describe('Videos upload & read (e2e)', () => {
   // 2. POST /videos/:id/part-urls
 
   it('sign-part-returns-public-presigned-url', async () => {
-    const draft = await createVideo(ownerToken, MAX_VIDEO_BYTES);
+    const draft = await createVideo(ownerToken, VIDEO_MAX_SIZE_BYTES);
 
     const res = await signPart(ownerToken, draft.id, 1).expect(201);
     const body = res.body as PartUrlResponse;

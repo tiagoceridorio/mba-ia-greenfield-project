@@ -39,7 +39,7 @@ docker compose exec nestjs-api npm run start:dev
 Services (Compose service name = host name inside the Docker network):
 - `nestjs-api` — NestJS API, port `3000`
 - `video-worker` — video processing worker (same image and code as the API, entrypoint `src/worker.ts`, no HTTP port); scratch files in the named volume `video-scratch` mounted at `/var/tmp/streamtube`
-- `db` — PostgreSQL 17, port `5432`, database `streamtube`, user/password `streamtube`
+- `db` — PostgreSQL 17, port `5432`, database `streamtube` (development), user/password `streamtube`; the test suites use the separate database `streamtube_test` in the same server (see "Test execution")
 - `mailpit` — SMTP capture, SMTP `1025`, web UI/API `8025`
 - `minio` — S3-compatible object storage, S3 API `9000`, web console `9001` (login: `STORAGE_ACCESS_KEY` / `STORAGE_SECRET_KEY` from `.env`)
 - `valkey` — queue backend for BullMQ (Redis protocol), port `6379`
@@ -101,7 +101,14 @@ curl http://localhost:3000
 
 ### Test execution
 
-Integration and e2e suites share a single test database (and the same MinIO and Valkey). They run in series: both scripts already pass `--runInBand`, so no extra flag is needed:
+**Tests never touch development data.** Every suite that cleans tables (unit/integration and e2e) runs on the dedicated database `streamtube_test`, in the same Postgres of the Compose (`db`), never on `streamtube`:
+
+- The Jest `globalSetup` (`src/test/global-setup.ts`, in both configs) connects to the `postgres` database, creates `streamtube_test` if it does not exist and applies the migrations to it. No manual step is needed.
+- The `setupFiles` entry `src/test/setup-test-env.ts` (both configs, after `dotenv/config`) sets `DB_NAME` and `DB_DATABASE` to `streamtube_test`, `STORAGE_BUCKET` to `streamtube-videos-test` and `QUEUE_PREFIX` to `streamtube-test` (suites that need isolation still pick their own bucket/prefix). Names in `src/test/test-environment.ts`.
+- `cleanAllTables()` and the migrations suite refuse to run on any database other than `streamtube_test` (`assertTestDatabase`).
+- **Exception — full upload flow** (`test/videos-upload-flow.e2e-spec.ts`): it needs the real `video-worker` container (phase-03-videos/TD-15 C), which reads the development database, bucket and queue prefix, so this suite points the API at those values from `.env`. It never calls `cleanAllTables`: it creates its own user and, in `afterAll`, removes only what it created — its videos, its objects and multiparts in the bucket, its jobs (`queue.remove(videoId)`), its channel, user and tokens.
+
+Integration and e2e suites share the test database (and the same MinIO and Valkey). They run in series: both scripts already pass `--runInBand`, so no extra flag is needed:
 
 ```bash
 docker compose exec nestjs-api npm test           # unit + integration, in series
@@ -136,7 +143,8 @@ Conventions for **how to write** each kind of test (mocking patterns, AAA struct
 
 These settings are required in `package.json` (jest config) and `test/jest-e2e.json` for the project's tests to work correctly:
 
-- `setupFiles: ["dotenv/config"]` — without this, `.env` is not loaded inside the Jest process. `DB_HOST`, `JWT_SECRET`, etc. fall back to undefined or to the host's `localhost`, breaking container-to-container DNS.
+- `setupFiles: ["dotenv/config", ".../src/test/setup-test-env.ts", ...]` — `dotenv/config` loads `.env` inside the Jest process (without it `DB_HOST`, `JWT_SECRET`, etc. fall back to undefined or to the host's `localhost`, breaking container-to-container DNS); `setup-test-env.ts` must come right after it to move the suites to `streamtube_test` and the test bucket/prefix.
+- `globalSetup: ".../src/test/global-setup.ts"` — creates and migrates `streamtube_test` before any suite. In `test/jest-e2e.json` the `rootDir` is `test/`, so the paths start with `<rootDir>/../src/test/`.
 - `testRegex: '.*\\.(spec|integration-spec)\\.ts$'` — covers both unit (`*.spec.ts`) and integration (`*.integration-spec.ts`) suffixes.
 
 Do not add new test-file suffixes; if a new test type is needed, update the regex deliberately.
@@ -213,7 +221,6 @@ Media routes answer `409 VIDEO_NOT_READY` unless the status is `pronto`. Error c
 | `STORAGE_PUBLIC_URL_TTL_SECONDS` | `900` | TTL of URLs handed to the client |
 | `QUEUE_HOST` / `QUEUE_PORT` | `valkey` / `6379` | Valkey connection |
 | `QUEUE_PREFIX` | `streamtube` | BullMQ key prefix (tests use their own) |
-| `VIDEO_MAX_SIZE_BYTES` | `10737418240` | Max upload size (10 GB) |
 | `VIDEO_PART_SIZE_BYTES` | `67108864` | Multipart part size (64 MiB; e2e uses 5 MiB) |
 | `VIDEO_PROCESSING_TIMEOUT_MS` | `7200000` | Job timeout (2 h) and stuck threshold of the sweeper |
 | `VIDEO_PROCESSING_ATTEMPTS` | `3` | Attempts for transient failures |
@@ -221,10 +228,12 @@ Media routes answer `409 VIDEO_NOT_READY` unless the status is `pronto`. Error c
 | `VIDEO_STALE_UPLOAD_HOURS` | `24` | Age after which an open upload is aborted |
 | `VIDEO_SCRATCH_DIR` | `/var/tmp/streamtube` | Worker scratch dir (`video-scratch` volume) |
 
+**Upload size limit — fixed, not configurable:** the ceiling is 10 GB (`10737418240` bytes) because the challenge requires exactly "até 10GB". It is the single constant `VIDEO_MAX_SIZE_BYTES` in `src/videos/videos.constants.ts`, used by `CreateVideoDto` (`@Max`, `422` above it), by the 10000-part rule that validates `VIDEO_PART_SIZE_BYTES` (`env.validation.ts`) and by the worker (`SIZE_EXCEEDED`). The database protects it too, with the CHECK `CHK_videos_declared_size_bytes` (`declared_size_bytes > 0 AND <= 10737418240`, migration `CreateVideos`). There is no `VIDEO_MAX_SIZE_BYTES` environment variable.
+
 **Tests:**
 
 ```bash
-# Unit + integration, in series (real Postgres, MinIO and Valkey; suites use their own bucket and QUEUE_PREFIX)
+# Unit + integration, in series (database streamtube_test; real MinIO and Valkey with test bucket and QUEUE_PREFIX)
 docker compose exec nestjs-api npm test
 docker compose exec nestjs-api npm test -- src/videos src/video-processing   # only the video suites
 
@@ -234,7 +243,7 @@ docker compose exec nestjs-api npm run test:e2e
 docker compose exec nestjs-api npm run test:e2e -- videos-upload-flow        # only the full flow
 ```
 
-`test/videos-upload-flow.e2e-spec.ts` uploads a generated MP4 in several parts straight to MinIO and waits for the real `video-worker` to reach `pronto` (and `erro` / `PROBE_FAILED` for an unreadable file). It fails in `beforeAll` if no worker is connected to `video-processing`.
+`test/videos-upload-flow.e2e-spec.ts` uploads a generated MP4 in several parts straight to MinIO and waits for the real `video-worker` to reach `pronto` (and `erro` / `PROBE_FAILED` for an unreadable file). It fails in `beforeAll` if no worker is connected to `video-processing`. It is the only suite on the development database, bucket and queue prefix (the ones the worker container reads) and cleans up only what it creates; every other suite uses `streamtube_test` (see "Test execution").
 
 **Worker logs** (`docker compose logs -f video-worker`):
 

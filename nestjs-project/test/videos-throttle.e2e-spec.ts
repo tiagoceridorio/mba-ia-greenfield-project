@@ -12,12 +12,13 @@ import {
   VIDEO_MAINTENANCE_QUEUE,
   VIDEO_PROCESSING_QUEUE,
 } from '../src/videos/queue/video-queue.constants';
-import { VIDEOS_THROTTLE } from '../src/videos/videos.constants';
+import {
+  VIDEO_MAX_SIZE_BYTES,
+  VIDEOS_THROTTLE,
+} from '../src/videos/videos.constants';
 import { createE2eApp, type E2eApp } from './support/e2e-app';
 import type { VideoUploadSessionResponse } from './types/video-responses';
 
-/** 10 GB: 160 parts of 64 MiB in production (more with the e2e part size). */
-const MAX_VIDEO_BYTES = 10737418240;
 /** Parts a 10 GB upload signs with the production part size (64 MiB). */
 const PARTS_OF_A_10GB_UPLOAD = 160;
 /** Global limit of the ThrottlerModule (AuthModule), still applied to /auth. */
@@ -86,7 +87,7 @@ describe('Rate limiting of /videos and /auth (e2e, real ThrottlerGuard)', () => 
       .set('Authorization', `Bearer ${token}`)
       .send({
         filename: 'aula-10gb.mp4',
-        size_bytes: MAX_VIDEO_BYTES,
+        size_bytes: VIDEO_MAX_SIZE_BYTES,
         mime_type: 'video/mp4',
       })
       .expect(201);

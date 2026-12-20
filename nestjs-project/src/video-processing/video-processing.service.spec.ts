@@ -8,11 +8,8 @@ import {
   ProcessFailedError,
 } from '../ffmpeg/process-runner';
 import { StorageService } from '../storage/storage.service';
-import {
-  MAX_VIDEO_SIZE_BYTES,
-  Video,
-  VideoStatus,
-} from '../videos/entities/video.entity';
+import { Video, VideoStatus } from '../videos/entities/video.entity';
+import { VIDEO_MAX_SIZE_BYTES } from '../videos/videos.constants';
 import { ScratchDirectory } from './scratch-directory';
 import { VideoProcessingFailure } from './video-processing.failure';
 import {
@@ -268,7 +265,7 @@ describe('VideoProcessingService', () => {
   describe('failures', () => {
     it('should reject with SIZE_EXCEEDED above 10GB without probing', async () => {
       storage.headObject.mockResolvedValue({
-        contentLength: MAX_VIDEO_SIZE_BYTES + 1,
+        contentLength: VIDEO_MAX_SIZE_BYTES + 1,
         contentType: 'video/mp4',
       });
 
@@ -286,7 +283,7 @@ describe('VideoProcessingService', () => {
 
     it('should accept exactly 10GB', async () => {
       storage.headObject.mockResolvedValue({
-        contentLength: MAX_VIDEO_SIZE_BYTES,
+        contentLength: VIDEO_MAX_SIZE_BYTES,
         contentType: 'video/mp4',
       });
 
