@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 12/15 completed
+**SIs:** 13/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -161,9 +161,17 @@
   - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.12 — Entrega de mídia: streaming, download e thumbnail
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 32 passing — `content-disposition.util.spec.ts` 6 + `video-media.service.spec.ts` 18 + `video-media.service.integration-spec.ts` 3 (Postgres e MinIO reais; Valkey só para o `VideoQueueModule` subir) + `test/videos-media.e2e-spec.ts` 5 (autorado a partir de `nestjs-project/specs/videos-media.plan.md`, um `it` por cenário). Rodados 2× seguidas com o mesmo resultado. Conferido também em 20/12/2026 no container: `videos.module.spec.ts` 1 e `test/videos.e2e-spec.ts` 7 seguem verdes (o controller ganhou dependência nova e o `openapi.json` mudou); `npx tsc --noEmit` exit 0; `npx eslint src/videos test/videos-media.e2e-spec.ts --max-warnings 0` sem erros nem avisos. A suíte inteira fica para a verificação final.
+- **Observations:**
+  - **Redirect:** as três rotas usam `@Redirect()` + `@Header('Cache-Control', 'no-store')` e devolvem `HttpRedirectResponse` `{ url, statusCode: 302 }` (conferido no Context7, docs atuais do NestJS; instalado `@nestjs/common` 11). O e2e confirma que o `Cache-Control` sai junto com o `302`. A API não lê nem repassa o arquivo: o e2e segue o `Location` com `fetch` até o MinIO e confere `206`, `Content-Range: bytes 0-1023/4096` e 1024 bytes iguais ao objeto semeado.
+  - **Ordem dos erros:** dono → `404 VIDEO_NOT_FOUND`; status ≠ `pronto` → `409 VIDEO_NOT_READY` (inclusive `erro`); só depois, sem `thumbnail_key` → `404`. Assim um vídeo em processamento responde `409` também na thumbnail.
+  - **`Content-Disposition`:** sempre leva `filename="<ascii>"` e `filename*=UTF-8''<percent-encoded>`. No fallback ASCII saem `"`, `\` e caracteres de controle (CR/LF incluídos); os demais caracteres fora de ASCII viram `_`; se não sobra nada, usa `download`. O `filename*` codifica também `'()*` (RFC 5987). O valor vai como `ResponseContentDisposition` da URL pré-assinada, e o MinIO devolve o header como foi assinado (conferido na integração e no e2e).
+  - **Stream sem `mime_type`:** quando o vídeo não tem `mime_type`, a URL vai sem `ResponseContentType` e o storage usa o `Content-Type` gravado no objeto.
+  - **`THUMBNAIL_MIME_TYPE`:** importado de `src/video-processing/video-processing.constants.ts` (só constantes, sem dependência de módulo) em vez de repetir `'image/jpeg'`.
+  - **Semeadura no e2e:** o rascunho vem de `POST /videos`; o multipart aberto é abortado na hora, os objetos são gravados com `StorageService.putObject` e a linha é atualizada pelo repositório. Bucket `streamtube-videos-e2e` e `QUEUE_PREFIX` `streamtube-e2e-media-<uuid>`, como no `videos.e2e-spec.ts`; o `afterAll` aborta multiparts e apaga `original`, `playback.mp4` e `thumbnail.jpg` de cada vídeo criado. O `STORAGE_PUBLIC_ENDPOINT=http://minio:9000` continua definido no próprio teste até o SI-03.13 trazer `test/setup-e2e-env.ts`.
+  - **`openapi.json` re-exportado** com `npm run openapi:export`: 216 linhas acrescentadas (as três rotas, cada uma com 302, 400, 401, 404 e 409), nenhuma removida. O `400` documenta o `VALIDATION_ERROR` do `:slug`, que o contrato não lista nessas rotas, mas que o `VideoSlugParamDto` produz.
+  - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.13 — E2E do fluxo completo contra a infraestrutura do Compose
 - **Status:** pending

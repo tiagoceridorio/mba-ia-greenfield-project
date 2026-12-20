@@ -7,6 +7,7 @@ import videoConfig from '../config/video.config';
 import { StorageModule } from '../storage/storage.module';
 import { Video } from './entities/video.entity';
 import { VideoQueueModule } from './queue/video-queue.module';
+import { VideoMediaService } from './video-media.service';
 import { VideosController } from './videos.controller';
 import { VideosService } from './videos.service';
 
@@ -20,6 +21,6 @@ import { VideosService } from './videos.service';
     VideoQueueModule,
   ],
   controllers: [VideosController],
-  providers: [VideosService],
+  providers: [VideosService, VideoMediaService],
 })
 export class VideosModule {}

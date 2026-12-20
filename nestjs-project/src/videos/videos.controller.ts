@@ -3,11 +3,14 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
+  type HttpRedirectResponse,
   HttpStatus,
   Param,
   ParseUUIDPipe,
   Post,
+  Redirect,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -26,6 +29,7 @@ import { VideoSlugParamDto } from './dto/video-slug-param.dto';
 import { VideoStatusDto } from './dto/video-status.dto';
 import { VideoUploadSessionDto } from './dto/video-upload-session.dto';
 import { VideoDto } from './dto/video.dto';
+import { VideoMediaService } from './video-media.service';
 import { VideosService } from './videos.service';
 
 /** Error response documented with the shared envelope. */
@@ -42,12 +46,21 @@ const VIDEO_NOT_FOUND_DESCRIPTION =
   'VIDEO_NOT_FOUND — video does not exist or belongs to another channel';
 const INVALID_VIDEO_STATE_DESCRIPTION =
   'INVALID_VIDEO_STATE — video is not in `rascunho` or has no open upload';
+const SLUG_VALIDATION_DESCRIPTION =
+  'VALIDATION_ERROR — slug out of the expected format';
+const VIDEO_NOT_READY_DESCRIPTION =
+  'VIDEO_NOT_READY — video status is not `pronto`';
+const MEDIA_REDIRECT_DESCRIPTION =
+  'Redirect to a short-lived presigned URL of the public storage endpoint (`Location` header, `Cache-Control: no-store`)';
 
 @ApiTags('videos')
 @ApiBearerAuth('access-token')
 @Controller('videos')
 export class VideosController {
-  constructor(private readonly videosService: VideosService) {}
+  constructor(
+    private readonly videosService: VideosService,
+    private readonly videoMediaService: VideoMediaService,
+  ) {}
 
   @Post()
   @ApiOperation({
@@ -158,7 +171,7 @@ export class VideosController {
       'Returns the state and metadata of a video of the caller channel.',
   })
   @ApiResponse({ status: 200, description: 'Video found', type: VideoDto })
-  @ApiErrorResponse(400, 'VALIDATION_ERROR — slug out of the expected format')
+  @ApiErrorResponse(400, SLUG_VALIDATION_DESCRIPTION)
   @ApiErrorResponse(401, UNAUTHORIZED_DESCRIPTION)
   @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)
   async findOne(
@@ -167,5 +180,71 @@ export class VideosController {
   ): Promise<VideoDto> {
     const video = await this.videosService.findBySlugForOwner(user.sub, slug);
     return VideoDto.fromEntity(video);
+  }
+
+  @Get(':slug/stream')
+  @Redirect()
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Stream a video',
+    description:
+      'Redirects to a short-lived presigned URL of the public storage endpoint. The storage answers `Range` requests with 206. Serves the faststart rendition when it exists, otherwise the original file.',
+  })
+  @ApiResponse({ status: 302, description: MEDIA_REDIRECT_DESCRIPTION })
+  @ApiErrorResponse(400, SLUG_VALIDATION_DESCRIPTION)
+  @ApiErrorResponse(401, UNAUTHORIZED_DESCRIPTION)
+  @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)
+  @ApiErrorResponse(409, VIDEO_NOT_READY_DESCRIPTION)
+  async stream(
+    @CurrentUser() user: JwtPayload,
+    @Param() { slug }: VideoSlugParamDto,
+  ): Promise<HttpRedirectResponse> {
+    const url = await this.videoMediaService.getStreamUrl(user.sub, slug);
+    return { url, statusCode: HttpStatus.FOUND };
+  }
+
+  @Get(':slug/download')
+  @Redirect()
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Download the original file',
+    description:
+      'Redirects to a short-lived presigned URL of the original file that the storage serves with `Content-Disposition: attachment` and the original file name.',
+  })
+  @ApiResponse({ status: 302, description: MEDIA_REDIRECT_DESCRIPTION })
+  @ApiErrorResponse(400, SLUG_VALIDATION_DESCRIPTION)
+  @ApiErrorResponse(401, UNAUTHORIZED_DESCRIPTION)
+  @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)
+  @ApiErrorResponse(409, VIDEO_NOT_READY_DESCRIPTION)
+  async download(
+    @CurrentUser() user: JwtPayload,
+    @Param() { slug }: VideoSlugParamDto,
+  ): Promise<HttpRedirectResponse> {
+    const url = await this.videoMediaService.getDownloadUrl(user.sub, slug);
+    return { url, statusCode: HttpStatus.FOUND };
+  }
+
+  @Get(':slug/thumbnail')
+  @Redirect()
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Get the video thumbnail',
+    description:
+      'Redirects to a short-lived presigned URL of the JPEG thumbnail generated during processing.',
+  })
+  @ApiResponse({ status: 302, description: MEDIA_REDIRECT_DESCRIPTION })
+  @ApiErrorResponse(400, SLUG_VALIDATION_DESCRIPTION)
+  @ApiErrorResponse(401, UNAUTHORIZED_DESCRIPTION)
+  @ApiErrorResponse(
+    404,
+    'VIDEO_NOT_FOUND — video does not exist, belongs to another channel or has no thumbnail',
+  )
+  @ApiErrorResponse(409, VIDEO_NOT_READY_DESCRIPTION)
+  async thumbnail(
+    @CurrentUser() user: JwtPayload,
+    @Param() { slug }: VideoSlugParamDto,
+  ): Promise<HttpRedirectResponse> {
+    const url = await this.videoMediaService.getThumbnailUrl(user.sub, slug);
+    return { url, statusCode: HttpStatus.FOUND };
   }
 }
