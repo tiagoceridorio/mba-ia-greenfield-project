@@ -1,3 +1,4 @@
+import { getQueueToken } from '@nestjs/bullmq';
 import type { ConfigType } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -6,13 +7,16 @@ import { randomBytes, randomUUID } from 'crypto';
 import { access, mkdtemp, readFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import type { Queue } from 'bullmq';
 import { DataSource, type Repository } from 'typeorm';
 import { promisify } from 'util';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { VerificationToken } from '../auth/entities/verification-token.entity';
 import { Channel } from '../channels/entities/channel.entity';
+import queueConfig from '../config/queue.config';
 import storageConfig from '../config/storage.config';
 import videoConfig from '../config/video.config';
+import { QueueModule } from '../queue/queue.module';
 import { StorageService } from '../storage/storage.service';
 import {
   cleanAllTables,
@@ -20,6 +24,10 @@ import {
 } from '../test/create-test-data-source';
 import { User } from '../users/entities/user.entity';
 import { Video, VideoStatus } from '../videos/entities/video.entity';
+import {
+  VIDEO_MAINTENANCE_QUEUE,
+  VIDEO_PROCESSING_QUEUE,
+} from '../videos/queue/video-queue.constants';
 import {
   originalObjectKey,
   playbackObjectKey,
@@ -46,6 +54,16 @@ const TEST_STORAGE_CONFIG: ConfigType<typeof storageConfig> = {
   bucket: 'streamtube-storage-it',
   internalUrlTtlSeconds: 21600,
   publicUrlTtlSeconds: 900,
+};
+
+/**
+ * `VideoProcessingModule` imports the queues and registers the sweeper
+ * scheduler on init: own prefix, so the `video-worker` container never sees it.
+ */
+const TEST_QUEUE_CONFIG: ConfigType<typeof queueConfig> = {
+  host: 'valkey',
+  port: 6379,
+  prefix: `streamtube-it-processing-${randomUUID()}`,
 };
 
 /** 3 s, 320x240, H.264 + AAC in MP4 (`moov` after `mdat`). */
@@ -188,13 +206,19 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
     module = await Test.createTestingModule({
       imports: [
         TypeOrmModule.forRoot(createTestDataSource(ALL_ENTITIES).options),
+        QueueModule,
         VideoProcessingModule,
       ],
     })
+      .overrideProvider(queueConfig.KEY)
+      .useValue(TEST_QUEUE_CONFIG)
       .overrideProvider(storageConfig.KEY)
       .useValue(TEST_STORAGE_CONFIG)
       .overrideProvider(videoConfig.KEY)
-      .useValue({ scratchDir: scratchRoot } as ConfigType<typeof videoConfig>)
+      .useValue({
+        scratchDir: scratchRoot,
+        sweepIntervalMs: 900000,
+      } as ConfigType<typeof videoConfig>)
       .compile();
     await module.init();
 
@@ -213,6 +237,9 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
       await storage.deleteObject(originalObjectKey(id));
       await storage.deleteObject(playbackObjectKey(id));
       await storage.deleteObject(thumbnailObjectKey(id));
+    }
+    for (const name of [VIDEO_PROCESSING_QUEUE, VIDEO_MAINTENANCE_QUEUE]) {
+      await module?.get<Queue>(getQueueToken(name)).obliterate({ force: true });
     }
     if (dataSource) {
       await cleanAllTables(dataSource);

@@ -137,6 +137,8 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
         scratchDir: scratchRoot,
         processingTimeoutMs: 7200000,
         processingAttempts: 3,
+        // VideoProcessingModule registers the sweeper scheduler on init.
+        sweepIntervalMs: 900000,
       } as ConfigType<typeof videoConfig>)
       .compile();
     await module.init();

@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 11/15 completed
+**SIs:** 12/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -148,9 +148,17 @@
   - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.11 — Varredura periódica (uploads parados e processamento travado)
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 31 passing com `--runInBand`, e o Jest terminou sozinho — `video-sweeper.service.spec.ts` 12 + `video-sweeper.service.integration-spec.ts` 7 (Postgres, MinIO e Valkey reais; `QUEUE_PREFIX` `streamtube-it-sweeper-<uuid>`, `now` injetado no futuro) + `video-sweeper.scheduler.integration-spec.ts` 2 (Valkey real; `QUEUE_PREFIX` `streamtube-it-scheduler-<uuid>`) + suítes ajustadas: `video-processing.module.spec.ts` 1, `video-processing.service.integration-spec.ts` 5, `video-processing.consumer.integration-spec.ts` 1, `worker.module.spec.ts` 3. Conferido também em 20/12/2026 no container: `npx tsc --noEmit` exit 0; `npx eslint 'src/video-processing/**/*.ts' 'src/worker/**/*.ts' src/videos/queue/video-queue.constants.ts --max-warnings 0` sem erros nem avisos; depois da execução `valkey-cli --scan --pattern 'streamtube-it-*'` volta vazio. Compose: dois `docker compose restart video-worker` seguidos deixam um único scheduler (`streamtube:video-maintenance:repeat` tem só `video-sweeper`, `every 900000`, `name sweep-videos`, opts `{"removeOnComplete":true,"removeOnFail":100}`); o worker segue `listening on queue "video-processing"` e o log mostra `[VideoSweeperService] sweep done: 0 multipart upload(s) aborted, 0 draft(s) removed, 0 video(s) re-enqueued`. A suíte inteira fica para a verificação final.
+- **Observations:**
+  - **BullMQ 5 (`upsertJobScheduler`):** conferido no Context7 (docs da 5.81.5; instalada 5.81.6). `upsertJobScheduler(id, { every }, { name, data, opts })`, `getJobScheduler(id)` e `getJobSchedulers(start, end)` existem nessa linha. O intervalo vem de `videoConfig.sweepIntervalMs` (`VIDEO_SWEEP_INTERVAL_MS`) e o corte de uploads de `videoConfig.staleUploadHours` (`VIDEO_STALE_UPLOAD_HOURS`), que já estavam no `.env.example` e no `.env` desde o SI-03.1; não entrou variável nova. Constante nova `VIDEO_MAINTENANCE_FAILED_JOBS_KEPT = 100` em `video-queue.constants.ts`.
+  - **Quais rascunhos saem:** a busca pega rascunhos com `created_at < corte` ou com `upload_id` entre os abortados agora (o rascunho é inserido logo depois do `createMultipartUpload`, então pode ter `created_at` alguns ms depois do `initiated`). Dos antigos, só sai quem tem `upload_id` nulo ou não listado; quem ainda tem multipart pendente fica. O `delete` repete `status = 'rascunho'`, para não apagar um vídeo cujo upload foi completado entre a busca e o delete. Não há `In([])`: o filtro por `upload_id` só entra quando algo foi abortado.
+  - **Falha em um item não interrompe a varredura:** erro ao abortar um multipart ou ao re-enfileirar um vídeo vai para o log e a varredura segue (tarefa de fundo, permitido por `nestjs-services.md`). Se o abort falha, o rascunho correspondente é mantido e entra na próxima rodada.
+  - **`sweep` devolve as contagens** (`{ abortedUploads, deletedDrafts, requeuedVideos }`), que também ficam como valor de retorno do job `sweep-videos`. O `VideoMaintenanceConsumer` lança erro para nome de job desconhecido e escuta `failed` e `error` (sem listener de `error`, o processo cai quando o Valkey cai, como no consumer de processamento). Usa `autorun` padrão, porque não mexe no scratch.
+  - **Suítes de SIs anteriores ajustadas:** como o `VideoProcessingModule` passou a importar o `VideoQueueModule` e a registrar o scheduler no init, `video-processing.module.spec.ts` importa o `QueueModule` (como o `videos.module.spec.ts` no SI-03.5); `video-processing.service.integration-spec.ts` ganhou `QueueModule` com `QUEUE_PREFIX` `streamtube-it-processing-<uuid>`, `sweepIntervalMs` no override do `videoConfig` e `obliterate` das duas filas no `afterAll`; `video-processing.consumer.integration-spec.ts` ganhou `sweepIntervalMs` no override. `worker.module.spec.ts` ganhou um teste que resolve o `VideoMaintenanceConsumer`, o `VideoSweeperService` e o `VideoSweeperScheduler`.
+  - **Bucket da integração:** o teste do sweeper usa o bucket compartilhado `streamtube-storage-it`; o `sweep(now + 25h)` aborta qualquer multipart sob `videos/` nesse bucket, inclusive sobras de outras suítes. Como a suíte roda `--runInBand`, nada concorrente é afetado. O `afterAll` aborta os multiparts que o próprio teste criou e que ainda estejam listados.
+  - **Fora do escopo:** o `requeue` remove um job `waiting` e adiciona outro, o que manda o vídeo para o fim da fila. Um vídeo que espera mais de 2 h na fila (fila longa com `concurrency: 1`) seria re-enfileirado a cada varredura e perderia a posição. Hoje não acontece; vale revisar se a fila crescer.
+  - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.12 — Entrega de mídia: streaming, download e thumbnail
 - **Status:** pending

@@ -4,6 +4,7 @@ import { DatabaseModule } from '../database/database.module';
 import { QueueModule } from '../queue/queue.module';
 import { UsersModule } from '../users/users.module';
 import { ScratchDirectory } from '../video-processing/scratch-directory';
+import { VideoMaintenanceConsumer } from '../video-processing/video-maintenance.consumer';
 import { VideoProcessingConsumer } from '../video-processing/video-processing.consumer';
 import { VideoProcessingModule } from '../video-processing/video-processing.module';
 import { VideoQueueModule } from '../videos/queue/video-queue.module';
@@ -23,7 +24,7 @@ import { VideoQueueModule } from '../videos/queue/video-queue.module';
     // `Video#channel` needs `Channel`, which in turn needs `User`.
     UsersModule,
   ],
-  providers: [VideoProcessingConsumer],
+  providers: [VideoProcessingConsumer, VideoMaintenanceConsumer],
 })
 export class WorkerModule implements OnApplicationBootstrap {
   constructor(
