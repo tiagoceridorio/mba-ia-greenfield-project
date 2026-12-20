@@ -6,5 +6,10 @@
   "transform": {
     "^.+\\.(t|j)s$": "ts-jest"
   },
-  "setupFiles": ["dotenv/config"]
+  "globalSetup": "<rootDir>/../src/test/global-setup.ts",
+  "setupFiles": [
+    "dotenv/config",
+    "<rootDir>/../src/test/setup-test-env.ts",
+    "<rootDir>/setup-e2e-env.ts"
+  ]
 }

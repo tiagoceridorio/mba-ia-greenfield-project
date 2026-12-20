@@ -37,89 +37,84 @@ How each external system is handled in tests. These strategies were confirmed wi
 
 ---
 
-## Object Storage — Local Filesystem
+## Object Storage — Real MinIO (Docker)
 
-**Strategy:** Local filesystem storage in development and tests. S3 in production.
+**Strategy:** the real MinIO of the Compose (`minio` service, S3 API on port `9000`, internal endpoint `http://minio:9000`). Do **not** use a local filesystem adapter and do **not** mock the S3 client in integration/e2e tests: presigned URLs, multipart uploads, `ListParts`, `HeadObject` and range reads only behave correctly against a real S3 implementation (per `phase-03-videos/TD-15`). Unit tests (`*.spec.ts`) still mock `StorageService`.
 
-**Approach:**
-- The storage layer should use an abstraction (e.g., `StorageService` interface) that allows switching between local filesystem and S3
-- In tests, use the local filesystem adapter — no mocking needed
-- Use a temporary directory for test uploads: `os.tmpdir()` or a dedicated `test-uploads/` directory
-- Clean up test files in `afterAll`
+**Isolation:**
+- Integration tests use a dedicated bucket (`streamtube-storage-it`) and a random key prefix per run (e.g., `it-storage/<uuid>/`), never the dev bucket (`streamtube-videos`). E2e tests that do not need the `video-worker` container use `streamtube-videos-e2e`.
+- `StorageService.onModuleInit()` creates the bucket if it does not exist — no manual setup.
+- Clean up in `afterAll`: delete every object the suite wrote and abort every multipart upload it left open. Open multiparts do not show up in `ListObjects`; list them with `ListMultipartUploadsCommand`.
+- Inside the container, `localhost:9000` is not MinIO. Sign URLs for `http://minio:9000` (`publicEndpoint` override in integration tests; `test/setup-e2e-env.ts` sets `STORAGE_PUBLIC_ENDPOINT=http://minio:9000` for e2e). SigV4 signs the `Host`, so a URL signed for one host fails on another.
+- Every presigned part `PUT` must send exactly the signed `content_length`. S3 requires ≥ 5 MiB for every part except the last; e2e sets `VIDEO_PART_SIZE_BYTES=5242880` to get several parts from a small fixture.
 
 **Setup pattern:**
 ```typescript
-// In test module setup
-{
-  provide: 'STORAGE_CONFIG',
-  useValue: {
-    driver: 'local',
-    basePath: path.join(os.tmpdir(), 'streamtube-test-uploads'),
-  },
-}
+const MINIO_ENDPOINT = 'http://minio:9000';
+
+module = await Test.createTestingModule({ imports: [StorageModule] })
+  .overrideProvider(storageConfig.KEY)
+  .useValue({
+    internalEndpoint: MINIO_ENDPOINT,
+    publicEndpoint: MINIO_ENDPOINT,
+    region: process.env.STORAGE_REGION ?? 'us-east-1',
+    accessKeyId: process.env.STORAGE_ACCESS_KEY!,
+    secretAccessKey: process.env.STORAGE_SECRET_KEY!,
+    bucket: 'streamtube-storage-it',
+    internalUrlTtlSeconds: 21600,
+    publicUrlTtlSeconds: 900,
+  })
+  .compile();
+await module.init(); // creates the bucket if missing
 ```
 
-**Integration test:**
-```typescript
-import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
+**Exercising a presigned URL:** call it with `fetch` (e.g., `PUT` a part; `GET` with `Range: bytes=0-1023` and assert `206`). The API must never proxy the bytes — assert the URL origin is the storage, not the API.
 
-describe('StorageService (integration)', () => {
-  const testDir = path.join(os.tmpdir(), 'streamtube-test-uploads');
-
-  afterAll(() => {
-    fs.rmSync(testDir, { recursive: true, force: true });
-  });
-
-  it('should upload and retrieve a file', async () => {
-    const buffer = Buffer.from('test content');
-    const key = await storageService.upload(buffer, 'test.txt');
-
-    const retrieved = await storageService.get(key);
-    expect(retrieved.toString()).toBe('test content');
-  });
-});
-```
+**Video fixtures:** generate them at test time with `ffmpeg -f lavfi` into a temp dir (see `test/support/video-fixture.ts`) and delete the dir in `afterAll`. Never commit binary fixtures.
 
 ---
 
-## Message Queue — Real (Docker)
+## Message Queue — BullMQ on Valkey (Docker)
 
-**Strategy:** Real message broker in Docker. The specific technology is TBD per the architecture diagram (likely BullMQ with Redis or RabbitMQ).
+**Strategy:** real BullMQ (`@nestjs/bullmq`) on the Compose `valkey` service (port `6379`, host `valkey`, never `localhost`) (per `phase-03-videos/TD-04`, `phase-03-videos/TD-15`). Unit tests mock the producer (`VideoProcessingQueue`) or the `Queue`.
 
-**When the queue technology is chosen, configure:**
-- A queue broker service in `compose.yaml` (e.g., Redis for BullMQ, RabbitMQ for AMQP)
-- Test isolation: use dedicated test queues or clean queues between tests
-- For publisher tests: assert the job is enqueued with correct data
-- For consumer tests: submit a job and assert the processing outcome
+**Isolation — exclusive `QUEUE_PREFIX` per suite:**
+- Each integration suite overrides `queueConfig` with its own prefix: `streamtube-it-<suite>-${randomUUID()}`. Never use the dev prefix (`QUEUE_PREFIX=streamtube`): the `video-worker` container consumes it and would take the jobs.
+- In `afterAll`, `obliterate({ force: true })` **every** queue the module registered (`video-processing` and `video-maintenance`), then `module.close()`. After the full suite, `docker compose exec valkey valkey-cli --scan --pattern 'streamtube-it-*'` must return nothing.
+- Between tests: `queue.drain(true)` + `queue.clean(0, 0, 'active' | 'completed' | 'failed')`.
+- Exception: the full-flow e2e (`test/videos-upload-flow.e2e-spec.ts`) uses the dev prefix on purpose, so the real `video-worker` container processes the job. It must **not** `obliterate` (that would delete dev jobs and the sweeper scheduler); it removes only its own jobs with `queue.remove(videoId)` (job id = video id), and fails fast when `getWorkersCount()` is 0.
 
-**Setup pattern (BullMQ example):**
+**Setup pattern:**
 ```typescript
-// In test module
-BullModule.forRoot({
-  connection: {
-    host: process.env.REDIS_HOST ?? 'localhost',
-    port: Number(process.env.REDIS_PORT ?? 6379),
-  },
-}),
-BullModule.registerQueue({ name: 'video-processing' }),
-```
+const TEST_QUEUE_CONFIG = {
+  host: 'valkey',
+  port: 6379,
+  prefix: `streamtube-it-queue-${randomUUID()}`,
+};
 
-```typescript
-describe('VideoService (integration - queue)', () => {
-  it('should enqueue a processing job on upload', async () => {
-    await videoService.upload(videoData);
+module = await Test.createTestingModule({
+  imports: [QueueModule, VideoQueueModule],
+})
+  .overrideProvider(queueConfig.KEY)
+  .useValue(TEST_QUEUE_CONFIG)
+  .compile();
+await module.init();
+queue = module.get(getQueueToken(VIDEO_PROCESSING_QUEUE));
 
-    const queue = module.get<Queue>(getQueueToken('video-processing'));
-    const jobs = await queue.getJobs(['waiting']);
-    expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toEqual(
-      expect.objectContaining({ videoId: expect.any(String) }),
-    );
-  });
+afterAll(async () => {
+  await queue?.obliterate({ force: true });
+  await module
+    ?.get<Queue>(getQueueToken(VIDEO_MAINTENANCE_QUEUE))
+    .obliterate({ force: true });
+  await module?.close();
 });
 ```
+
+**Producer tests:** assert the job in the queue (`queue.getJob(videoId)`): name, data `{ videoId }`, `jobId`, `attempts`, `backoff`.
+
+**Consumer tests without a running processor:** create `new Worker(name, null, { connection, prefix, autorun: false })` and pull jobs with `worker.getNextJob(token)`, so the test decides when a job becomes `active`. Close it with `worker.close(true)`.
+
+**Consumers are registered only in `WorkerModule`** (per `phase-03-videos/TD-05`). Importing `VideosModule` or `AppModule` in a test never starts a consumer.
 
 ---
 

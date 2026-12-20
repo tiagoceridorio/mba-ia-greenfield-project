@@ -1,6 +1,10 @@
 FROM node:25.6.0-slim
 
-RUN apt update && apt install -y procps curl
+RUN apt update && apt install -y procps curl ffmpeg
+
+# Scratch root of the video worker (VIDEO_SCRATCH_DIR). Created here owned by
+# `node` so the named volume mounted on it inherits that owner.
+RUN mkdir -p /var/tmp/streamtube && chown node:node /var/tmp/streamtube
 
 WORKDIR /home/node/app
 

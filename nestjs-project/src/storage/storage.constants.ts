@@ -1,0 +1,6 @@
+export const STORAGE_BUCKET_BOOTSTRAP = {
+  MAX_ATTEMPTS: 10,
+  RETRY_DELAY_MS: 1000,
+} as const;
+
+export const STORAGE_UPLOAD_FILE_PART_SIZE_BYTES = 64 * 1024 * 1024;

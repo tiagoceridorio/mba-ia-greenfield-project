@@ -43,11 +43,11 @@ O projeto é um monorepo baseado em containers Docker. Cada subprojeto sobe sua 
 
 - **Frontend** (Next.js 16, App Router + React Server Components) — interface da plataforma. Segue o **modelo BFF**: o navegador nunca chama a API NestJS diretamente; todo tráfego passa por Route Handlers same-origin em `app/api/**`, que fazem proxy server-side para a API.
 - **API** (NestJS 11) — regras de negócio, autenticação (JWT + refresh token rotation), envio de e-mails e acesso ao banco.
-- **Database** (PostgreSQL 17) — usuários, canais e tokens de autenticação.
+- **Database** (PostgreSQL 17) — usuários, canais, tokens de autenticação e vídeos.
 - **Email Service** (Mailpit) — captura os e-mails transacionais (confirmação de conta e recuperação de senha) em uma UI local.
-- **Video Worker** (FFmpeg) — processamento de vídeos *(planejado — Fase 03)*.
-- **Object Storage** (S3/MinIO) — arquivos de vídeo e thumbnails *(planejado — Fase 03)*.
-- **Message Queue** — fila de processamento de vídeos *(planejado — Fase 03)*.
+- **Video Worker** (`video-worker`, mesmo código da API com entrypoint `src/worker.ts`) — consome a fila e roda `ffprobe`/FFmpeg: metadados, thumbnail e, quando o codec toca no navegador, uma cópia com *faststart* para streaming.
+- **Object Storage** (MinIO, S3-compatível) — vídeo original, cópia de reprodução e thumbnail. O upload vai **direto do cliente para o MinIO**, por URLs pré-assinadas de multipart; os bytes do vídeo nunca passam pela API.
+- **Message Queue** (BullMQ sobre Valkey) — fila `video-processing` e fila de manutenção com o *sweeper* de uploads abandonados e vídeos parados.
 
 O diagrama de arquitetura completo (C4) está em `docs/diagrams/software-arch.mermaid`.
 
@@ -55,12 +55,15 @@ O diagrama de arquitetura completo (C4) está em `docs/diagrams/software-arch.me
 
 Os dois subprojetos têm stacks Docker **separadas**. Suba primeiro o backend, rode as migrations e depois o frontend.
 
-### 1. Backend (NestJS + PostgreSQL + Mailpit)
+### 1. Backend (NestJS + PostgreSQL + Mailpit + MinIO + Valkey + worker)
 
 ```bash
 cd nestjs-project
 
-# Sobe API, banco e Mailpit
+# Arquivo de ambiente (apenas na primeira vez) — o compose lê dele as credenciais do MinIO
+cp .env.example .env
+
+# Sobe API, banco, Mailpit, MinIO, Valkey e o worker de vídeo
 docker compose up -d
 
 # Instala dependências (apenas na primeira vez)
@@ -73,6 +76,8 @@ docker compose exec nestjs-api npm run migration:run
 docker compose exec -d nestjs-api npm run start:dev
 ```
 
+O worker (`video-worker`) sobe sozinho com o `docker compose up -d`: o comando do container já é `npm run start:worker:dev`. Ele está pronto quando `docker compose logs video-worker` mostra `listening on queue "video-processing"`.
+
 Serviços disponíveis:
 
 | Serviço | URL / Porta |
@@ -80,6 +85,8 @@ Serviços disponíveis:
 | API NestJS | http://localhost:3000 |
 | PostgreSQL | `localhost:5432` (db/user/senha: `streamtube`) |
 | Mailpit (UI de e-mails) | http://localhost:8025 |
+| MinIO (API S3 / console) | http://localhost:9000 / http://localhost:9001 (login: `STORAGE_ACCESS_KEY` / `STORAGE_SECRET_KEY` do `.env`) |
+| Valkey (fila) | `localhost:6379` |
 | Swagger (opcional) | http://localhost:3000/api/docs — habilite com `SWAGGER_ENABLED=true` |
 
 ### 2. Frontend (Next.js)
@@ -110,7 +117,10 @@ docker compose exec nestjs-api npm run test:e2e       # end-to-end (HTTP via sup
 docker compose exec nestjs-api npm run test:cov       # cobertura
 ```
 
-Sufixos: `*.spec.ts` (unitário), `*.integration-spec.ts` (integração com banco real), `*.e2e-spec.ts` (end-to-end). Testes de integração/e2e rodam com `--runInBand`.
+Sufixos: `*.spec.ts` (unitário), `*.integration-spec.ts` (integração com banco real), `*.e2e-spec.ts` (end-to-end). Os testes rodam em série (`--runInBand`) contra a infraestrutura real do Compose: PostgreSQL, MinIO, Valkey e FFmpeg, sem mocks desses serviços.
+
+- Os testes usam um banco próprio, `streamtube_test`, criado e migrado automaticamente no primeiro `npm test`, além de bucket e prefixo de fila de teste. Rodar a suíte não apaga dados do ambiente de desenvolvimento.
+- O e2e do fluxo completo (`test/videos-upload-flow.e2e-spec.ts`) envia um MP4 em partes direto ao MinIO e espera o container `video-worker` real levar o vídeo a `pronto`. Por depender do worker, ele usa os recursos de desenvolvimento e remove ao final só o que criou.
 
 ### Frontend (Vitest + Playwright)
 
@@ -124,7 +134,7 @@ Sufixos: `*.test.ts(x)` (unitário), `*.integration.test.ts(x)` (Route Handlers 
 
 ## ✅ Funcionalidades implementadas
 
-**Fase 01 — Configuração base** e **Fase 02 — Autenticação** estão concluídas (backend + frontend).
+**Fase 01 — Configuração base** e **Fase 02 — Autenticação** estão concluídas (backend + frontend). **Fase 03 — Upload e Processamento de Vídeos** está concluída no backend (a interface de vídeo fica para as próximas fases).
 
 ### Autenticação (Fase 02)
 
@@ -151,6 +161,36 @@ Telas e Route Handlers BFF (`next-frontend`):
 
 Segurança: senhas com **Argon2**, **JWT** com `JwtAuthGuard` global (opt-out via `@Public()`), **rotação de refresh token** com detecção de reuso, **rate limiting** (`ThrottlerGuard`) nos endpoints de auth, e sessão no navegador via **iron-session** (cookies HTTP-only).
 
+### Vídeos (Fase 03)
+
+Fluxo: **pré-cadastro como rascunho → upload em partes direto ao storage → conclusão → processamento automático → streaming e download**.
+
+1. `POST /videos` cria o vídeo como `rascunho`, com uma URL única (`slug` aleatório de 11 caracteres, protegido por `UNIQUE` no banco) e abre um upload multipart no MinIO. Limite: 10 GB.
+2. Para cada parte (64 MiB), `POST /videos/:id/part-urls` devolve uma URL pré-assinada; o cliente faz o `PUT` da parte **direto no MinIO**. O tamanho de cada parte vai assinado na URL, então o storage recusa parte maior.
+3. `POST /videos/:id/upload/complete` fecha o multipart, confere o tamanho real, muda o status para `processando` e publica o job na fila.
+4. O worker extrai duração, resolução e codecs, gera a thumbnail e muda o status para `pronto`, ou para `erro` com o motivo em `failure_reason`.
+5. `GET /videos/:slug/stream` e `/download` redirecionam (302) para URLs pré-assinadas do MinIO. O streaming usa requisições `Range` (resposta `206`), sem baixar o arquivo inteiro; o download vem com `Content-Disposition: attachment` e o nome original.
+
+| Método & Rota | Descrição |
+|---------------|-----------|
+| `POST /videos` | Pré-cadastra o vídeo (rascunho) e abre o upload multipart |
+| `POST /videos/:id/part-urls` | URL pré-assinada de uma parte |
+| `POST /videos/:id/upload/complete` | Conclui o upload e enfileira o processamento |
+| `DELETE /videos/:id/upload` | Cancela o upload e apaga o rascunho |
+| `GET /videos/:slug` | Dados e status do vídeo |
+| `GET /videos/:slug/stream` | Streaming (302 → URL com suporte a `Range`) |
+| `GET /videos/:slug/download` | Download (302 → URL com `Content-Disposition: attachment`) |
+| `GET /videos/:slug/thumbnail` | Thumbnail (302 → URL da imagem) |
+
+Todas as rotas exigem o access token e só enxergam vídeos do próprio canal; vídeo de outro canal responde 404. Status no banco: `rascunho → processando → pronto | erro`.
+
+Robustez:
+- **Concorrência na conclusão:** conclusão e cancelamento travam a linha do vídeo, e duas conclusões simultâneas resultam em uma 200 e outra 409.
+- **Processamento pertence a uma execução:** cada execução reivindica o vídeo com um token, e só ela marca `pronto` ou `erro`. O prazo do job vale para o processamento inteiro.
+- **Upload abandonado:** o *sweeper* aborta uploads parados há 24 h e reenfileira vídeos parados em `processando`.
+
+Detalhes completos (contratos, erros, decisões e variáveis de ambiente) estão em `nestjs-project/CLAUDE.md`, `docs/decisions/technical-decisions-phase-03-videos.md` e `docs/phases/phase-03-videos/`. Problemas comuns: `docs/troubleshooting/videos.md`.
+
 ## 🛠️ Estrutura do Projeto
 
 ```
@@ -160,7 +200,10 @@ green-field-ia-project/
 │   ├── phases/                          # Planos e implementação por fase
 │   │   ├── phase-01-configuracao-base/
 │   │   ├── phase-02-auth/               # Auth (backend)
-│   │   └── phase-02-auth-frontend/      # Auth (frontend)
+│   │   ├── phase-02-auth-frontend/      # Auth (frontend)
+│   │   └── phase-03-videos/             # Vídeos: contexto, validação, plano, progresso, library-refs
+│   ├── decisions/                       # Decisões técnicas por fase
+│   ├── troubleshooting/                 # Guias de problemas comuns (vídeos)
 │   └── diagrams/
 │       └── software-arch.mermaid        # Diagrama de arquitetura (C4)
 ├── nestjs-project/                      # Backend API (NestJS 11)
@@ -171,9 +214,16 @@ green-field-ia-project/
 │   │   ├── mail/                        # Envio de e-mails (templates Handlebars)
 │   │   ├── common/                      # Filtros, pipes e exceptions de domínio
 │   │   ├── config/                      # Configs namespaced (Joi)
-│   │   └── database/                    # data-source, migrations e seeds
+│   │   ├── database/                    # data-source, migrations e seeds
+│   │   ├── videos/                      # Módulo de vídeos: upload, status, mídia, sweeper
+│   │   ├── storage/                     # Cliente S3/MinIO e URLs pré-assinadas
+│   │   ├── queue/                       # Conexão BullMQ/Valkey
+│   │   ├── ffmpeg/                      # Wrapper de ffprobe/ffmpeg (spawn sem shell)
+│   │   ├── video-processing/            # Consumer da fila e processamento (worker)
+│   │   ├── worker/                      # WorkerModule (só fila, banco e storage; sem HTTP)
+│   │   └── worker.ts                    # Entrypoint do worker de vídeo
 │   ├── test/                            # Testes e2e
-│   ├── compose.yaml                     # Docker Compose (API + PostgreSQL + Mailpit)
+│   ├── compose.yaml                     # Docker Compose (API, worker, PostgreSQL, Mailpit, MinIO, Valkey)
 │   └── Dockerfile.dev
 ├── next-frontend/                       # Frontend (Next.js 16, App Router)
 │   ├── app/                             # Rotas, layouts, páginas e Route Handlers BFF
@@ -195,7 +245,7 @@ green-field-ia-project/
 |------|-----------|--------|
 | **01** | Configuração Base do Projeto | ✅ Concluída |
 | **02** | Cadastro, Login e Gerenciamento de Conta | ✅ Concluída |
-| **03** | Upload e Processamento de Vídeos | ⏳ Planejada |
+| **03** | Upload e Processamento de Vídeos | ✅ Concluída (backend) |
 | **04** | Gerenciamento de Vídeos e Canal | ⏳ Planejada |
 | **05** | Página de Visualização do Vídeo | ⏳ Planejada |
 | **06** | Interações Sociais (Likes, Comentários, Inscrições) | ⏳ Planejada |
@@ -209,9 +259,16 @@ Detalhes completos em `docs/project-plan.md`.
 |--------|------------|
 | Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS 4, shadcn/ui, React Hook Form + Zod, iron-session, openapi-fetch |
 | Backend | NestJS 11, TypeScript, TypeORM, JWT, Argon2, Mailer (Handlebars) |
+| Vídeo | MinIO (S3) com `@aws-sdk/client-s3`, BullMQ sobre Valkey, FFmpeg/ffprobe |
 | Banco de Dados | PostgreSQL 17 |
 | E-mail (dev) | Mailpit |
 | Containerização | Docker, Docker Compose |
 | Testes | Jest, Supertest (backend); Vitest, MSW, Playwright (frontend) |
 | Qualidade | ESLint, Prettier |
 </content>
+
+## ⚠️ Limitações conhecidas
+
+- **Dependências da base:** `npm audit` aponta vulnerabilidades em pacotes que já vinham no projeto base (Fases 01–02). Nenhuma vem dos pacotes adicionados na Fase 03; a atualização ficou fora do escopo desta fase.
+- **Extensão `uuid-ossp`:** as migrations usam `uuid_generate_v4()` mas não criam a extensão. Ela é instalada pelo TypeORM quando a conexão carrega as entidades (o que acontece na API e no setup dos testes). Isso vem das migrations da base.
+- **Reprodução garantida só para H.264** (com áudio AAC ou MP3, ou sem áudio): só esses vídeos ganham a cópia com *faststart*. Os demais (por exemplo VP9 ou HEVC) ficam `pronto` servindo o original, com `playback_compatible=false`, e podem não tocar em todo navegador; não há transcodificação nesta fase.
