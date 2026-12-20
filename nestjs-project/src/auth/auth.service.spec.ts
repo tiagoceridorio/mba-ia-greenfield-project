@@ -2,8 +2,8 @@ import * as argon2 from 'argon2';
 import * as crypto from 'crypto';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { JwtModule } from '@nestjs/jwt';
-import { Test } from '@nestjs/testing';
-import { Repository } from 'typeorm';
+import { Test, type TestingModule } from '@nestjs/testing';
+import type { DeepPartial, FindOneOptions, SelectQueryBuilder } from 'typeorm';
 import authConfig from '../config/auth.config';
 import {
   EmailAlreadyExistsException,
@@ -14,6 +14,7 @@ import {
   TokenReuseDetectedException,
 } from '../common/exceptions/domain.exception';
 import { MailService } from '../mail/mail.service';
+import type { User } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { AuthService } from './auth.service';
 import { RefreshToken } from './entities/refresh-token.entity';
@@ -31,71 +32,100 @@ const mockAuthConfig = {
   passwordResetTokenExpirationHours: 1,
 };
 
+/**
+ * Standalone, typed jest mocks for every collaborator of AuthService.
+ * Keeping them as plain function properties (instead of reading them back
+ * as methods from the injected service instances) keeps `mock.calls` typed
+ * and avoids unbound-method references in assertions.
+ */
+function createMocks() {
+  return {
+    users: {
+      findByEmail: jest.fn<Promise<User | null>, [string]>(),
+      findByEmailWithChannel: jest.fn<Promise<User | null>, [string]>(),
+      createUserWithChannel: jest.fn<Promise<User>, [string, string]>(),
+      save: jest.fn<Promise<void>, [User]>().mockResolvedValue(undefined),
+    },
+    mail: {
+      sendConfirmationEmail: jest
+        .fn<Promise<void>, [string, string, string]>()
+        .mockResolvedValue(undefined),
+      sendPasswordResetEmail: jest
+        .fn<Promise<void>, [string, string, string]>()
+        .mockResolvedValue(undefined),
+    },
+    verificationTokenRepo: {
+      create: jest.fn<VerificationToken, [DeepPartial<VerificationToken>]>(),
+      save: jest
+        .fn<Promise<VerificationToken>, [VerificationToken]>()
+        .mockResolvedValue({} as VerificationToken),
+      findOne: jest.fn<
+        Promise<VerificationToken | null>,
+        [FindOneOptions<VerificationToken>]
+      >(),
+      createQueryBuilder: jest.fn<SelectQueryBuilder<VerificationToken>, []>(),
+    },
+    refreshTokenRepo: {
+      create: jest
+        .fn<RefreshToken, [DeepPartial<RefreshToken>]>()
+        .mockReturnValue({} as RefreshToken),
+      save: jest
+        .fn<Promise<RefreshToken>, [RefreshToken]>()
+        .mockResolvedValue({} as RefreshToken),
+      findOne: jest.fn<
+        Promise<RefreshToken | null>,
+        [FindOneOptions<RefreshToken>]
+      >(),
+      createQueryBuilder: jest.fn<SelectQueryBuilder<RefreshToken>, []>(),
+    },
+  };
+}
+
+type AuthServiceMocks = ReturnType<typeof createMocks>;
+
+function buildTestModule(mocks: AuthServiceMocks): Promise<TestingModule> {
+  return Test.createTestingModule({
+    imports: [
+      JwtModule.register({
+        secret: 'test-secret',
+        signOptions: { expiresIn: '15m' },
+      }),
+    ],
+    providers: [
+      AuthService,
+      { provide: UsersService, useValue: mocks.users },
+      { provide: MailService, useValue: mocks.mail },
+      {
+        provide: getRepositoryToken(VerificationToken),
+        useValue: mocks.verificationTokenRepo,
+      },
+      {
+        provide: getRepositoryToken(RefreshToken),
+        useValue: mocks.refreshTokenRepo,
+      },
+      {
+        provide: authConfig.KEY,
+        useValue: mockAuthConfig,
+      },
+    ],
+  }).compile();
+}
+
 describe('AuthService — register', () => {
   let authService: AuthService;
-  let usersService: jest.Mocked<UsersService>;
-  let mailService: jest.Mocked<MailService>;
-  let verificationTokenRepository: jest.Mocked<Repository<VerificationToken>>;
+  let mocks: AuthServiceMocks;
 
   beforeEach(async () => {
-    const module = await Test.createTestingModule({
-      imports: [
-        JwtModule.register({
-          secret: 'test-secret',
-          signOptions: { expiresIn: '15m' },
-        }),
-      ],
-      providers: [
-        AuthService,
-        {
-          provide: UsersService,
-          useValue: {
-            findByEmail: jest.fn(),
-            createUserWithChannel: jest.fn(),
-          },
-        },
-        {
-          provide: MailService,
-          useValue: {
-            sendConfirmationEmail: jest.fn().mockResolvedValue(undefined),
-          },
-        },
-        {
-          provide: getRepositoryToken(VerificationToken),
-          useValue: {
-            create: jest.fn(),
-            save: jest.fn().mockResolvedValue({}),
-          },
-        },
-        {
-          provide: getRepositoryToken(RefreshToken),
-          useValue: {
-            create: jest.fn().mockReturnValue({}),
-            save: jest.fn().mockResolvedValue({}),
-            findOne: jest.fn(),
-            createQueryBuilder: jest.fn(),
-          },
-        },
-        {
-          provide: authConfig.KEY,
-          useValue: mockAuthConfig,
-        },
-      ],
-    }).compile();
-
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    usersService = module.get(UsersService);
-    mailService = module.get(MailService);
-    verificationTokenRepository = module.get(
-      getRepositoryToken(VerificationToken),
-    );
   });
 
   it('throws EmailAlreadyExistsException when email is already registered', async () => {
-    usersService.findByEmail.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue({
       id: 'u1',
       email: 'test@example.com',
-    } as any);
+    } as User);
 
     await expect(
       authService.register({
@@ -106,85 +136,85 @@ describe('AuthService — register', () => {
   });
 
   it('hashes the password before creating the user', async () => {
-    usersService.findByEmail.mockResolvedValue(null);
-    usersService.createUserWithChannel.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue(null);
+    mocks.users.createUserWithChannel.mockResolvedValue({
       id: 'u1',
       email: 'new@example.com',
       channel: { name: 'new' },
-    } as any);
-    verificationTokenRepository.create.mockReturnValue({} as any);
+    } as User);
+    mocks.verificationTokenRepo.create.mockReturnValue({} as VerificationToken);
 
     await authService.register({
       email: 'new@example.com',
       password: 'plaintext',
     });
 
-    const [, hashedPassword] = usersService.createUserWithChannel.mock.calls[0];
+    const [, hashedPassword] = mocks.users.createUserWithChannel.mock.calls[0];
     expect(hashedPassword).not.toBe('plaintext');
     expect(hashedPassword).toMatch(/^\$argon2/);
   });
 
   it('calls createUserWithChannel with the correct email', async () => {
-    usersService.findByEmail.mockResolvedValue(null);
-    usersService.createUserWithChannel.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue(null);
+    mocks.users.createUserWithChannel.mockResolvedValue({
       id: 'u1',
       email: 'new@example.com',
       channel: { name: 'new' },
-    } as any);
-    verificationTokenRepository.create.mockReturnValue({} as any);
+    } as User);
+    mocks.verificationTokenRepo.create.mockReturnValue({} as VerificationToken);
 
     await authService.register({
       email: 'new@example.com',
       password: 'password123',
     });
 
-    expect(usersService.createUserWithChannel).toHaveBeenCalledWith(
+    expect(mocks.users.createUserWithChannel).toHaveBeenCalledWith(
       'new@example.com',
       expect.any(String),
     );
   });
 
   it('stores a verification token with EMAIL_CONFIRMATION type', async () => {
-    usersService.findByEmail.mockResolvedValue(null);
-    usersService.createUserWithChannel.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue(null);
+    mocks.users.createUserWithChannel.mockResolvedValue({
       id: 'u1',
       email: 'new@example.com',
       channel: { name: 'new' },
-    } as any);
+    } as User);
     const createdToken = {
       type: VerificationTokenType.EMAIL_CONFIRMATION,
     } as VerificationToken;
-    verificationTokenRepository.create.mockReturnValue(createdToken);
+    mocks.verificationTokenRepo.create.mockReturnValue(createdToken);
 
     await authService.register({
       email: 'new@example.com',
       password: 'password123',
     });
 
-    expect(verificationTokenRepository.create).toHaveBeenCalledWith(
+    expect(mocks.verificationTokenRepo.create).toHaveBeenCalledWith(
       expect.objectContaining({
         type: VerificationTokenType.EMAIL_CONFIRMATION,
         user_id: 'u1',
       }),
     );
-    expect(verificationTokenRepository.save).toHaveBeenCalledWith(createdToken);
+    expect(mocks.verificationTokenRepo.save).toHaveBeenCalledWith(createdToken);
   });
 
   it('sends a confirmation email with the raw token', async () => {
-    usersService.findByEmail.mockResolvedValue(null);
-    usersService.createUserWithChannel.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue(null);
+    mocks.users.createUserWithChannel.mockResolvedValue({
       id: 'u1',
       email: 'new@example.com',
       channel: { name: 'mynick' },
-    } as any);
-    verificationTokenRepository.create.mockReturnValue({} as any);
+    } as User);
+    mocks.verificationTokenRepo.create.mockReturnValue({} as VerificationToken);
 
     await authService.register({
       email: 'new@example.com',
       password: 'password123',
     });
 
-    expect(mailService.sendConfirmationEmail).toHaveBeenCalledWith(
+    expect(mocks.mail.sendConfirmationEmail).toHaveBeenCalledWith(
       'new@example.com',
       'mynick',
       expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -192,13 +222,13 @@ describe('AuthService — register', () => {
   });
 
   it('returns the user id and email', async () => {
-    usersService.findByEmail.mockResolvedValue(null);
-    usersService.createUserWithChannel.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue(null);
+    mocks.users.createUserWithChannel.mockResolvedValue({
       id: 'u1',
       email: 'new@example.com',
       channel: { name: 'new' },
-    } as any);
-    verificationTokenRepository.create.mockReturnValue({} as any);
+    } as User);
+    mocks.verificationTokenRepo.create.mockReturnValue({} as VerificationToken);
 
     const result = await authService.register({
       email: 'new@example.com',
@@ -209,70 +239,14 @@ describe('AuthService — register', () => {
   });
 });
 
-function buildTestModule() {
-  return Test.createTestingModule({
-    imports: [
-      JwtModule.register({
-        secret: 'test-secret',
-        signOptions: { expiresIn: '15m' },
-      }),
-    ],
-    providers: [
-      AuthService,
-      {
-        provide: UsersService,
-        useValue: {
-          findByEmail: jest.fn(),
-          findByEmailWithChannel: jest.fn(),
-          createUserWithChannel: jest.fn(),
-          save: jest.fn().mockResolvedValue(undefined),
-        },
-      },
-      {
-        provide: MailService,
-        useValue: {
-          sendConfirmationEmail: jest.fn().mockResolvedValue(undefined),
-          sendPasswordResetEmail: jest.fn().mockResolvedValue(undefined),
-        },
-      },
-      {
-        provide: getRepositoryToken(VerificationToken),
-        useValue: {
-          create: jest.fn(),
-          save: jest.fn().mockResolvedValue({}),
-          findOne: jest.fn(),
-          createQueryBuilder: jest.fn(),
-        },
-      },
-      {
-        provide: getRepositoryToken(RefreshToken),
-        useValue: {
-          create: jest.fn().mockReturnValue({}),
-          save: jest.fn().mockResolvedValue({}),
-          findOne: jest.fn(),
-          createQueryBuilder: jest.fn(),
-        },
-      },
-      {
-        provide: authConfig.KEY,
-        useValue: mockAuthConfig,
-      },
-    ],
-  }).compile();
-}
-
 describe('AuthService — confirm', () => {
   let authService: AuthService;
-  let usersService: jest.Mocked<UsersService>;
-  let verificationTokenRepository: jest.Mocked<Repository<VerificationToken>>;
+  let mocks: AuthServiceMocks;
 
   beforeEach(async () => {
-    const module = await buildTestModule();
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    usersService = module.get(UsersService);
-    verificationTokenRepository = module.get(
-      getRepositoryToken(VerificationToken),
-    );
   });
 
   it('marks user as confirmed and token as used for a valid token', async () => {
@@ -281,27 +255,27 @@ describe('AuthService — confirm', () => {
       .createHash('sha256')
       .update(rawToken)
       .digest('hex');
-    const user = { id: 'u1', is_confirmed: false } as any;
+    const user = { id: 'u1', is_confirmed: false } as User;
     const record = {
       token_hash: tokenHash,
       type: VerificationTokenType.EMAIL_CONFIRMATION,
       used_at: null,
       expires_at: new Date(Date.now() + 60_000),
       user,
-    } as any;
+    } as VerificationToken;
 
-    verificationTokenRepository.findOne.mockResolvedValue(record);
+    mocks.verificationTokenRepo.findOne.mockResolvedValue(record);
 
     await authService.confirm(rawToken);
 
     expect(record.used_at).toBeInstanceOf(Date);
     expect(user.is_confirmed).toBe(true);
-    expect(verificationTokenRepository.save).toHaveBeenCalledWith(record);
-    expect(usersService.save).toHaveBeenCalledWith(user);
+    expect(mocks.verificationTokenRepo.save).toHaveBeenCalledWith(record);
+    expect(mocks.users.save).toHaveBeenCalledWith(user);
   });
 
   it('throws InvalidTokenException when token is not found', async () => {
-    verificationTokenRepository.findOne.mockResolvedValue(null);
+    mocks.verificationTokenRepo.findOne.mockResolvedValue(null);
 
     await expect(authService.confirm('nonexistent-token')).rejects.toThrow(
       InvalidTokenException,
@@ -316,9 +290,9 @@ describe('AuthService — confirm', () => {
       used_at: null,
       expires_at: new Date(Date.now() - 1000),
       user: { id: 'u1', is_confirmed: false },
-    } as any;
+    } as VerificationToken;
 
-    verificationTokenRepository.findOne.mockResolvedValue(record);
+    mocks.verificationTokenRepo.findOne.mockResolvedValue(record);
 
     await expect(authService.confirm(rawToken)).rejects.toThrow(
       TokenExpiredException,
@@ -328,40 +302,34 @@ describe('AuthService — confirm', () => {
 
 describe('AuthService — resendConfirmation', () => {
   let authService: AuthService;
-  let usersService: jest.Mocked<UsersService>;
-  let mailService: jest.Mocked<MailService>;
-  let verificationTokenRepository: jest.Mocked<Repository<VerificationToken>>;
+  let mocks: AuthServiceMocks;
 
   beforeEach(async () => {
-    const module = await buildTestModule();
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    usersService = module.get(UsersService);
-    mailService = module.get(MailService);
-    verificationTokenRepository = module.get(
-      getRepositoryToken(VerificationToken),
-    );
   });
 
   it('returns silently when email is not found', async () => {
-    usersService.findByEmailWithChannel.mockResolvedValue(null);
+    mocks.users.findByEmailWithChannel.mockResolvedValue(null);
 
     await expect(
       authService.resendConfirmation('unknown@example.com'),
     ).resolves.toBeUndefined();
-    expect(mailService.sendConfirmationEmail).not.toHaveBeenCalled();
+    expect(mocks.mail.sendConfirmationEmail).not.toHaveBeenCalled();
   });
 
   it('returns silently when user is already confirmed', async () => {
-    usersService.findByEmailWithChannel.mockResolvedValue({
+    mocks.users.findByEmailWithChannel.mockResolvedValue({
       id: 'u1',
       is_confirmed: true,
       channel: { name: 'nick' },
-    } as any);
+    } as User);
 
     await expect(
       authService.resendConfirmation('confirmed@example.com'),
     ).resolves.toBeUndefined();
-    expect(mailService.sendConfirmationEmail).not.toHaveBeenCalled();
+    expect(mocks.mail.sendConfirmationEmail).not.toHaveBeenCalled();
   });
 
   it('invalidates old tokens and sends a new confirmation email', async () => {
@@ -370,8 +338,8 @@ describe('AuthService — resendConfirmation', () => {
       email: 'user@example.com',
       is_confirmed: false,
       channel: { name: 'nick' },
-    } as any;
-    usersService.findByEmailWithChannel.mockResolvedValue(user);
+    } as User;
+    mocks.users.findByEmailWithChannel.mockResolvedValue(user);
 
     const qbMock = {
       update: jest.fn().mockReturnThis(),
@@ -380,21 +348,21 @@ describe('AuthService — resendConfirmation', () => {
       andWhere: jest.fn().mockReturnThis(),
       execute: jest.fn().mockResolvedValue(undefined),
     };
-    verificationTokenRepository.createQueryBuilder.mockReturnValue(
-      qbMock as any,
+    mocks.verificationTokenRepo.createQueryBuilder.mockReturnValue(
+      qbMock as unknown as SelectQueryBuilder<VerificationToken>,
     );
-    verificationTokenRepository.create.mockReturnValue({} as any);
+    mocks.verificationTokenRepo.create.mockReturnValue({} as VerificationToken);
 
     await authService.resendConfirmation('user@example.com');
 
     expect(qbMock.execute).toHaveBeenCalled();
-    expect(verificationTokenRepository.create).toHaveBeenCalledWith(
+    expect(mocks.verificationTokenRepo.create).toHaveBeenCalledWith(
       expect.objectContaining({
         type: VerificationTokenType.EMAIL_CONFIRMATION,
         user_id: 'u1',
       }),
     );
-    expect(mailService.sendConfirmationEmail).toHaveBeenCalledWith(
+    expect(mocks.mail.sendConfirmationEmail).toHaveBeenCalledWith(
       'user@example.com',
       'nick',
       expect.any(String),
@@ -404,8 +372,7 @@ describe('AuthService — resendConfirmation', () => {
 
 describe('AuthService — login', () => {
   let authService: AuthService;
-  let usersService: jest.Mocked<UsersService>;
-  let refreshTokenRepository: jest.Mocked<Repository<RefreshToken>>;
+  let mocks: AuthServiceMocks;
   let hashedTestPassword: string;
 
   beforeAll(async () => {
@@ -413,14 +380,13 @@ describe('AuthService — login', () => {
   });
 
   beforeEach(async () => {
-    const module = await buildTestModule();
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    usersService = module.get(UsersService);
-    refreshTokenRepository = module.get(getRepositoryToken(RefreshToken));
   });
 
   it('throws InvalidCredentialsException when email is not found', async () => {
-    usersService.findByEmail.mockResolvedValue(null);
+    mocks.users.findByEmail.mockResolvedValue(null);
 
     await expect(
       authService.login({
@@ -431,12 +397,12 @@ describe('AuthService — login', () => {
   });
 
   it('throws InvalidCredentialsException when password is wrong', async () => {
-    usersService.findByEmail.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue({
       id: 'u1',
       email: 'user@example.com',
       password: hashedTestPassword,
       is_confirmed: true,
-    } as any);
+    } as User);
 
     await expect(
       authService.login({
@@ -447,12 +413,12 @@ describe('AuthService — login', () => {
   });
 
   it('throws EmailNotConfirmedException when user is not confirmed', async () => {
-    usersService.findByEmail.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue({
       id: 'u1',
       email: 'user@example.com',
       password: hashedTestPassword,
       is_confirmed: false,
-    } as any);
+    } as User);
 
     await expect(
       authService.login({
@@ -463,12 +429,12 @@ describe('AuthService — login', () => {
   });
 
   it('returns access_token and refresh_token on valid credentials', async () => {
-    usersService.findByEmail.mockResolvedValue({
+    mocks.users.findByEmail.mockResolvedValue({
       id: 'u1',
       email: 'user@example.com',
       password: hashedTestPassword,
       is_confirmed: true,
-    } as any);
+    } as User);
 
     const result = await authService.login({
       email: 'user@example.com',
@@ -479,26 +445,26 @@ describe('AuthService — login', () => {
     expect(result.refresh_token).toBeDefined();
     expect(typeof result.access_token).toBe('string');
     expect(typeof result.refresh_token).toBe('string');
-    expect(refreshTokenRepository.save).toHaveBeenCalled();
+    expect(mocks.refreshTokenRepo.save).toHaveBeenCalled();
   });
 });
 
 describe('AuthService — refresh', () => {
   let authService: AuthService;
-  let refreshTokenRepository: jest.Mocked<Repository<RefreshToken>>;
+  let mocks: AuthServiceMocks;
 
-  const mockUser = { id: 'u1', email: 'user@example.com' } as any;
+  const mockUser = { id: 'u1', email: 'user@example.com' } as User;
   const rawToken = 'a'.repeat(64);
   const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
 
   beforeEach(async () => {
-    const module = await buildTestModule();
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    refreshTokenRepository = module.get(getRepositoryToken(RefreshToken));
   });
 
   it('throws InvalidTokenException when token is not found', async () => {
-    refreshTokenRepository.findOne.mockResolvedValue(null);
+    mocks.refreshTokenRepo.findOne.mockResolvedValue(null);
 
     await expect(authService.refresh(rawToken)).rejects.toThrow(
       InvalidTokenException,
@@ -513,8 +479,8 @@ describe('AuthService — refresh', () => {
       user: mockUser,
       expires_at: new Date(Date.now() - 1000),
       revoked_at: null,
-    } as any;
-    refreshTokenRepository.findOne.mockResolvedValue(record);
+    } as RefreshToken;
+    mocks.refreshTokenRepo.findOne.mockResolvedValue(record);
 
     await expect(authService.refresh(rawToken)).rejects.toThrow(
       TokenExpiredException,
@@ -529,15 +495,15 @@ describe('AuthService — refresh', () => {
       user: mockUser,
       expires_at: new Date(Date.now() + 60_000),
       revoked_at: null,
-    } as any;
-    refreshTokenRepository.findOne.mockResolvedValue(record);
-    refreshTokenRepository.create.mockReturnValue({} as any);
+    } as RefreshToken;
+    mocks.refreshTokenRepo.findOne.mockResolvedValue(record);
+    mocks.refreshTokenRepo.create.mockReturnValue({} as RefreshToken);
 
     const result = await authService.refresh(rawToken);
 
     expect(record.revoked_at).toBeInstanceOf(Date);
-    expect(refreshTokenRepository.save).toHaveBeenCalledWith(record);
-    expect(refreshTokenRepository.create).toHaveBeenCalledWith(
+    expect(mocks.refreshTokenRepo.save).toHaveBeenCalledWith(record);
+    expect(mocks.refreshTokenRepo.create).toHaveBeenCalledWith(
       expect.objectContaining({ family: 'family-uuid', user_id: 'u1' }),
     );
     expect(result.access_token).toBeDefined();
@@ -554,14 +520,14 @@ describe('AuthService — refresh', () => {
       user: mockUser,
       expires_at: new Date(Date.now() + 60_000),
       revoked_at: revokedAt,
-    } as any;
-    refreshTokenRepository.findOne.mockResolvedValue(record);
+    } as RefreshToken;
+    mocks.refreshTokenRepo.findOne.mockResolvedValue(record);
 
     const result = await authService.refresh(rawToken);
 
     expect(result.access_token).toBeDefined();
     expect(result.refresh_token).toBe(rawToken);
-    expect(refreshTokenRepository.createQueryBuilder).not.toHaveBeenCalled();
+    expect(mocks.refreshTokenRepo.createQueryBuilder).not.toHaveBeenCalled();
   });
 
   it('revokes entire family and throws TokenReuseDetectedException beyond grace period', async () => {
@@ -573,8 +539,8 @@ describe('AuthService — refresh', () => {
       user: mockUser,
       expires_at: new Date(Date.now() + 60_000),
       revoked_at: revokedAt,
-    } as any;
-    refreshTokenRepository.findOne.mockResolvedValue(record);
+    } as RefreshToken;
+    mocks.refreshTokenRepo.findOne.mockResolvedValue(record);
 
     const qbMock = {
       update: jest.fn().mockReturnThis(),
@@ -583,7 +549,9 @@ describe('AuthService — refresh', () => {
       andWhere: jest.fn().mockReturnThis(),
       execute: jest.fn().mockResolvedValue(undefined),
     };
-    refreshTokenRepository.createQueryBuilder.mockReturnValue(qbMock as any);
+    mocks.refreshTokenRepo.createQueryBuilder.mockReturnValue(
+      qbMock as unknown as SelectQueryBuilder<RefreshToken>,
+    );
 
     await expect(authService.refresh(rawToken)).rejects.toThrow(
       TokenReuseDetectedException,
@@ -598,12 +566,12 @@ describe('AuthService — refresh', () => {
 
 describe('AuthService — logout', () => {
   let authService: AuthService;
-  let refreshTokenRepository: jest.Mocked<Repository<RefreshToken>>;
+  let mocks: AuthServiceMocks;
 
   beforeEach(async () => {
-    const module = await buildTestModule();
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    refreshTokenRepository = module.get(getRepositoryToken(RefreshToken));
   });
 
   it('revokes all active refresh tokens for the user', async () => {
@@ -614,11 +582,15 @@ describe('AuthService — logout', () => {
       andWhere: jest.fn().mockReturnThis(),
       execute: jest.fn().mockResolvedValue(undefined),
     };
-    refreshTokenRepository.createQueryBuilder.mockReturnValue(qbMock as any);
+    mocks.refreshTokenRepo.createQueryBuilder.mockReturnValue(
+      qbMock as unknown as SelectQueryBuilder<RefreshToken>,
+    );
 
     await authService.logout('user-id-123');
 
-    expect(qbMock.set).toHaveBeenCalledWith({ revoked_at: expect.any(Date) });
+    expect(qbMock.set).toHaveBeenCalledWith({
+      revoked_at: expect.any(Date) as unknown,
+    });
     expect(qbMock.where).toHaveBeenCalledWith('user_id = :userId', {
       userId: 'user-id-123',
     });
@@ -629,27 +601,21 @@ describe('AuthService — logout', () => {
 
 describe('AuthService — forgotPassword', () => {
   let authService: AuthService;
-  let usersService: jest.Mocked<UsersService>;
-  let mailService: jest.Mocked<MailService>;
-  let verificationTokenRepository: jest.Mocked<Repository<VerificationToken>>;
+  let mocks: AuthServiceMocks;
 
   beforeEach(async () => {
-    const module = await buildTestModule();
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    usersService = module.get(UsersService);
-    mailService = module.get(MailService);
-    verificationTokenRepository = module.get(
-      getRepositoryToken(VerificationToken),
-    );
   });
 
   it('returns silently when email is not registered', async () => {
-    usersService.findByEmailWithChannel.mockResolvedValue(null);
+    mocks.users.findByEmailWithChannel.mockResolvedValue(null);
 
     await expect(
       authService.forgotPassword('unknown@example.com'),
     ).resolves.toBeUndefined();
-    expect(mailService.sendPasswordResetEmail).not.toHaveBeenCalled();
+    expect(mocks.mail.sendPasswordResetEmail).not.toHaveBeenCalled();
   });
 
   it('invalidates previous reset tokens and sends a reset email', async () => {
@@ -657,8 +623,8 @@ describe('AuthService — forgotPassword', () => {
       id: 'u1',
       email: 'user@example.com',
       channel: { name: 'nick' },
-    } as any;
-    usersService.findByEmailWithChannel.mockResolvedValue(user);
+    } as User;
+    mocks.users.findByEmailWithChannel.mockResolvedValue(user);
 
     const qbMock = {
       update: jest.fn().mockReturnThis(),
@@ -667,10 +633,10 @@ describe('AuthService — forgotPassword', () => {
       andWhere: jest.fn().mockReturnThis(),
       execute: jest.fn().mockResolvedValue(undefined),
     };
-    verificationTokenRepository.createQueryBuilder.mockReturnValue(
-      qbMock as any,
+    mocks.verificationTokenRepo.createQueryBuilder.mockReturnValue(
+      qbMock as unknown as SelectQueryBuilder<VerificationToken>,
     );
-    verificationTokenRepository.create.mockReturnValue({} as any);
+    mocks.verificationTokenRepo.create.mockReturnValue({} as VerificationToken);
 
     await authService.forgotPassword('user@example.com');
 
@@ -678,13 +644,13 @@ describe('AuthService — forgotPassword', () => {
     expect(qbMock.andWhere).toHaveBeenCalledWith('type = :type', {
       type: VerificationTokenType.PASSWORD_RESET,
     });
-    expect(verificationTokenRepository.create).toHaveBeenCalledWith(
+    expect(mocks.verificationTokenRepo.create).toHaveBeenCalledWith(
       expect.objectContaining({
         type: VerificationTokenType.PASSWORD_RESET,
         user_id: 'u1',
       }),
     );
-    expect(mailService.sendPasswordResetEmail).toHaveBeenCalledWith(
+    expect(mocks.mail.sendPasswordResetEmail).toHaveBeenCalledWith(
       'user@example.com',
       'nick',
       expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -694,22 +660,16 @@ describe('AuthService — forgotPassword', () => {
 
 describe('AuthService — resetPassword', () => {
   let authService: AuthService;
-  let usersService: jest.Mocked<UsersService>;
-  let verificationTokenRepository: jest.Mocked<Repository<VerificationToken>>;
-  let refreshTokenRepository: jest.Mocked<Repository<RefreshToken>>;
+  let mocks: AuthServiceMocks;
 
   beforeEach(async () => {
-    const module = await buildTestModule();
+    mocks = createMocks();
+    const module = await buildTestModule(mocks);
     authService = module.get(AuthService);
-    usersService = module.get(UsersService);
-    verificationTokenRepository = module.get(
-      getRepositoryToken(VerificationToken),
-    );
-    refreshTokenRepository = module.get(getRepositoryToken(RefreshToken));
   });
 
   it('throws InvalidTokenException when token is not found', async () => {
-    verificationTokenRepository.findOne.mockResolvedValue(null);
+    mocks.verificationTokenRepo.findOne.mockResolvedValue(null);
 
     await expect(
       authService.resetPassword('badtoken', 'newpassword'),
@@ -724,8 +684,8 @@ describe('AuthService — resetPassword', () => {
       used_at: null,
       expires_at: new Date(Date.now() - 1000),
       user: { id: 'u1', password: 'oldhash' },
-    } as any;
-    verificationTokenRepository.findOne.mockResolvedValue(record);
+    } as VerificationToken;
+    mocks.verificationTokenRepo.findOne.mockResolvedValue(record);
 
     await expect(
       authService.resetPassword(rawToken, 'newpassword'),
@@ -734,15 +694,15 @@ describe('AuthService — resetPassword', () => {
 
   it('hashes the new password, marks token used, and revokes refresh tokens', async () => {
     const rawToken = 'd'.repeat(64);
-    const user = { id: 'u1', password: 'oldhash' } as any;
+    const user = { id: 'u1', password: 'oldhash' } as User;
     const record = {
       token_hash: crypto.createHash('sha256').update(rawToken).digest('hex'),
       type: VerificationTokenType.PASSWORD_RESET,
       used_at: null,
       expires_at: new Date(Date.now() + 60_000),
       user,
-    } as any;
-    verificationTokenRepository.findOne.mockResolvedValue(record);
+    } as VerificationToken;
+    mocks.verificationTokenRepo.findOne.mockResolvedValue(record);
 
     const qbMock = {
       update: jest.fn().mockReturnThis(),
@@ -751,15 +711,17 @@ describe('AuthService — resetPassword', () => {
       andWhere: jest.fn().mockReturnThis(),
       execute: jest.fn().mockResolvedValue(undefined),
     };
-    refreshTokenRepository.createQueryBuilder.mockReturnValue(qbMock as any);
+    mocks.refreshTokenRepo.createQueryBuilder.mockReturnValue(
+      qbMock as unknown as SelectQueryBuilder<RefreshToken>,
+    );
 
     await authService.resetPassword(rawToken, 'newplaintext');
 
     expect(record.used_at).toBeInstanceOf(Date);
     expect(user.password).not.toBe('oldhash');
     expect(user.password).toMatch(/^\$argon2/);
-    expect(verificationTokenRepository.save).toHaveBeenCalledWith(record);
-    expect(usersService.save).toHaveBeenCalledWith(user);
+    expect(mocks.verificationTokenRepo.save).toHaveBeenCalledWith(record);
+    expect(mocks.users.save).toHaveBeenCalledWith(user);
     expect(qbMock.where).toHaveBeenCalledWith('user_id = :userId', {
       userId: 'u1',
     });

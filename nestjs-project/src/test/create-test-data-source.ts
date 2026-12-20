@@ -1,4 +1,10 @@
-import { DataSource, EntitySchema, MigrationInterface } from 'typeorm';
+import {
+  DataSource,
+  type DataSourceOptions,
+  type MigrationInterface,
+} from 'typeorm';
+
+type EntityList = NonNullable<DataSourceOptions['entities']>;
 
 interface TestDataSourceOptions {
   synchronize?: boolean;
@@ -6,7 +12,7 @@ interface TestDataSourceOptions {
 }
 
 export function createTestDataSource(
-  entities: (Function | string | EntitySchema<any>)[],
+  entities: EntityList,
   options: TestDataSourceOptions = {},
 ): DataSource {
   const { synchronize = true, migrations } = options;

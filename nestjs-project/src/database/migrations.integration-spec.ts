@@ -31,12 +31,22 @@ describe('Database migrations (integration)', () => {
 
     await dataSource.initialize();
 
-    await Promise.all([
-      ...MANAGED_TABLES.map((table) =>
-        dataSource.query(`DROP TABLE IF EXISTS "${table}" CASCADE`),
-      ),
-      dataSource.query(`DROP TABLE IF EXISTS "migrations" CASCADE`),
-    ]);
+    // Drops run one at a time: a single pg client does not run queries in
+    // parallel, and Promise.all here only hides ordering and error sources.
+    for (const table of [...MANAGED_TABLES, 'migrations']) {
+      await dataSource.query(`DROP TABLE IF EXISTS "${table}" CASCADE`);
+    }
+
+    // Enum types outlive their tables; without this, re-applying the
+    // migrations fails with `type "..._enum" already exists`.
+    const enumTypes = await dataSource.query<{ typname: string }[]>(
+      `SELECT t.typname FROM pg_type t
+       JOIN pg_namespace n ON n.oid = t.typnamespace
+       WHERE n.nspname = 'public' AND t.typtype = 'e'`,
+    );
+    for (const { typname } of enumTypes) {
+      await dataSource.query(`DROP TYPE IF EXISTS "${typname}" CASCADE`);
+    }
   });
 
   afterAll(async () => {
