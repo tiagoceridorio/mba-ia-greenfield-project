@@ -2,17 +2,22 @@
 
 ## Environment Startup Verification
 
-**Default behavior:** starting the environment means starting **only infrastructure services** (database, mail, etc.) — **never** start the NestJS application server unless the user explicitly asks to run/serve the project (e.g., "rode o projeto", "suba o servidor", "run the app").
+**Default behavior:** starting the environment means starting **only infrastructure services** (database, mail, object storage, queue, video worker) — **never** start the NestJS application server unless the user explicitly asks to run/serve the project (e.g., "rode o projeto", "suba o servidor", "run the app").
+
+`docker compose up -d` brings up every service, including `video-worker` (it runs `npm run start:worker:dev` as its container command). The API container (`nestjs-api`) only starts the container; the HTTP server still needs `npm run start:dev`.
 
 After starting infrastructure, always confirm the containers are up before proceeding:
 
 ```bash
-docker compose ps   # all services must show status "running"
+docker compose ps   # all services must show status "running"; db, minio and valkey also "(healthy)"
 ```
 
 Then verify each infrastructure service is actually ready to accept connections — not just running:
 
 - **PostgreSQL:** `docker compose exec db pg_isready -U streamtube` — expect `accepting connections`
+- **MinIO:** `curl -f http://localhost:9000/minio/health/ready` — expect exit code 0 (HTTP 200)
+- **Valkey:** `docker compose exec valkey valkey-cli ping` — expect `PONG`
+- **Video worker:** `docker compose logs video-worker | grep 'listening on queue'` — expect `connected, listening on queue "video-processing"`
 
 Only start the NestJS dev server (`npm run start:dev`) when the user **explicitly** asks to run the application — never as part of "start the environment".
 
@@ -31,9 +36,13 @@ docker compose exec nestjs-api npm install
 docker compose exec nestjs-api npm run start:dev
 ```
 
-Services:
+Services (Compose service name = host name inside the Docker network):
 - `nestjs-api` — NestJS API, port `3000`
+- `video-worker` — video processing worker (same image and code as the API, entrypoint `src/worker.ts`, no HTTP port); scratch files in the named volume `video-scratch` mounted at `/var/tmp/streamtube`
 - `db` — PostgreSQL 17, port `5432`, database `streamtube`, user/password `streamtube`
+- `mailpit` — SMTP capture, SMTP `1025`, web UI/API `8025`
+- `minio` — S3-compatible object storage, S3 API `9000`, web console `9001` (login: `STORAGE_ACCESS_KEY` / `STORAGE_SECRET_KEY` from `.env`)
+- `valkey` — queue backend for BullMQ (Redis protocol), port `6379`
 
 All verification and teardown commands run on the **host machine**:
 
@@ -44,8 +53,13 @@ curl http://localhost:3000
 # Verify PostgreSQL is ready (runs inside the db container)
 docker compose exec db pg_isready -U streamtube
 
+# Verify MinIO and Valkey are ready
+curl -f http://localhost:9000/minio/health/ready
+docker compose exec valkey valkey-cli ping
+
 # Check container logs
 docker compose logs nestjs-api
+docker compose logs video-worker
 docker compose logs db
 
 # Tear down the entire environment
@@ -60,13 +74,16 @@ docker compose down
 
 ```bash
 npm run start:dev                        # Dev server with hot-reload
-npm run build                            # Compile to dist/
-npm run start:prod                       # Run compiled build
+npm run build                            # Compile to dist/ (dist/main.js and dist/worker.js)
+npm run start:prod                       # Run compiled API (node dist/main)
+npm run start:worker                     # Run compiled worker (node dist/worker) — production
+npm run start:worker:dev                 # Worker in watch mode, compiled to dist-worker/ (video-worker container command)
 
-npm test                                 # Unit tests
+npm test                                 # Unit + integration tests (jest --runInBand)
+npm run test:integration                 # Integration tests only (--runInBand)
 npm run test:watch                       # Unit tests in watch mode
 npm run test:cov                         # Coverage report
-npm run test:e2e                         # End-to-end tests (always with --runInBand)
+npm run test:e2e                         # End-to-end tests (--runInBand; needs video-worker up)
 
 npx tsc --noEmit                         # Type-check (required before declaring a task done)
 npm run lint                             # ESLint with auto-fix
@@ -84,14 +101,14 @@ curl http://localhost:3000
 
 ### Test execution
 
-Integration and e2e suites share a single test database. They **must** be run with `--runInBand`:
+Integration and e2e suites share a single test database (and the same MinIO and Valkey). They run in series: both scripts already pass `--runInBand`, so no extra flag is needed:
 
 ```bash
-docker compose exec nestjs-api npm test -- --runInBand
-docker compose exec nestjs-api npm run test:e2e   # already configured
+docker compose exec nestjs-api npm test           # unit + integration, in series
+docker compose exec nestjs-api npm run test:e2e   # e2e, in series
 ```
 
-Parallel execution causes FK violations, deadlocks, and cross-suite contamination because suites truncate or seed shared tables concurrently.
+Parallel execution causes FK violations, deadlocks, and cross-suite contamination because suites truncate or seed shared tables concurrently. Also do **not** run `npm test` and `npm run test:e2e` at the same time in two processes — each command serializes its own suites, not the other's.
 
 During active development, run only the tests related to the file being changed (`npm test -- path/to/file.spec.ts`). Before declaring a task done, run the full suite — see the global `CLAUDE.md` → "Definition of Done (Technical)".
 
@@ -99,7 +116,7 @@ During active development, run only the tests related to the file being changed 
 
 Commands that never exit (dev server, watch modes) must be run in background in the Bash tool — otherwise the agent blocks indefinitely waiting for the process to return.
 
-This applies to: `start:dev`, `start:prod`, `test:watch`, and any other persistent process.
+This applies to: `start:dev`, `start:prod`, `start:worker`, `start:worker:dev`, `test:watch`, and any other persistent process. The worker normally runs as the `video-worker` container; to restart it use `docker compose restart video-worker` instead of running it by hand.
 
 ## Test Type Selection
 
@@ -138,13 +155,92 @@ MAIL_FROM="StreamTube <noreply@streamtube.local>"
 
 Whenever possible, prefer storing only the bare address in `.env` and composing display names in code (e.g., in `mail.config.ts`) so the file stays shell-safe.
 
+**Hosts in `.env`:** every host is a Compose service name (`DB_HOST=db`, `MAIL_HOST=mailpit`, `QUEUE_HOST=valkey`, `STORAGE_INTERNAL_ENDPOINT=http://minio:9000`). The **only** exception is `STORAGE_PUBLIC_ENDPOINT` (`http://localhost:9000` in dev): it is the host the browser uses to reach MinIO and is used **only to sign presigned URLs handed to the client** — never for a container-to-container connection (per `phase-03-videos/TD-12`). SigV4 signs the host, so a URL signed for one host is rejected on another. The e2e suites run inside the container and override it to `http://minio:9000` in `test/setup-e2e-env.ts`.
+
 ## Build Assets
 
 `tsc` (and therefore `nest build`) only emits compiled `.ts` files to `dist/`. Any non-TypeScript runtime asset — Handlebars templates (`.hbs`), JSON fixtures, static config files, etc. — must be declared in `nest-cli.json` under `compilerOptions.assets` (with `watchAssets: true` for dev). Without that, the file exists in `src/` but is missing in `dist/` and runtime fails only after build.
 
+**Two outputs:** `nest-cli.json` has `deleteOutDir: true`. The API dev server compiles to `dist/`; the dev worker (`start:worker:dev`) compiles to `dist-worker/` through `tsconfig.worker.json`, so one recompilation does not wipe the other's output. `dist-worker/` is gitignored. Production uses one `npm run build` that emits both `dist/main.js` and `dist/worker.js`.
+
+## Videos
+
+Upload and processing of videos (phase 03). Plan: `docs/phases/phase-03-videos/`. Troubleshooting: `docs/troubleshooting/videos.md`.
+
+**Flow:** the video bytes never pass through the API.
+
+1. `POST /videos` with `{ filename, size_bytes, mime_type }` → creates the video as a draft (`rascunho`) with a unique `slug`, opens a multipart upload in MinIO and returns `{ id, slug, status, part_size, part_count }`.
+2. For each part, `POST /videos/:id/part-urls` with `{ part_number }` → returns `{ part_number, url, content_length, expires_in }`. The client `PUT`s exactly `content_length` bytes **directly to the storage** at `url` (presigned, signed for `STORAGE_PUBLIC_ENDPOINT`).
+3. `POST /videos/:id/upload/complete` → the API lists the parts, completes the multipart, checks the stored size, moves the video to `processando` and publishes job `process-video` (`{ videoId }`, `jobId = videoId`) on queue `video-processing`.
+4. The `video-worker` consumes the job (concurrency 1): `ffprobe` metadata (duration, resolution, codecs, bitrate), `playback.mp4` (faststart remux, only when the codecs play in a browser), `thumbnail.jpg` (one frame) → status `pronto`, or `erro` with `failure_reason`.
+5. `DELETE /videos/:id/upload` cancels a draft upload (aborts the multipart).
+
+**Endpoints** (all require the JWT access token; a video of another channel answers `404 VIDEO_NOT_FOUND`):
+
+| Method | Route | Success | Purpose |
+|--------|-------|---------|---------|
+| `POST` | `/videos` | `201` | Start upload (draft + multipart) |
+| `POST` | `/videos/:id/part-urls` | `201` | Presigned URL of one part |
+| `POST` | `/videos/:id/upload/complete` | `200` | Complete upload and enqueue processing |
+| `DELETE` | `/videos/:id/upload` | `204` | Cancel upload |
+| `GET` | `/videos/:slug` | `200` | Video data and status |
+| `GET` | `/videos/:slug/stream` | `302` | Redirect to presigned URL (range requests, no full download) |
+| `GET` | `/videos/:slug/download` | `302` | Redirect to presigned URL with `Content-Disposition: attachment` |
+| `GET` | `/videos/:slug/thumbnail` | `302` | Redirect to presigned URL of the thumbnail |
+
+Media routes answer `409 VIDEO_NOT_READY` unless the status is `pronto`. Error codes: `docs/phases/phase-03-videos/phase-03-videos.md` → `### Error Catalog`.
+
+**Status** (`videos_status_enum`): `rascunho` (upload open) → `processando` (job queued or running) → `pronto` | `erro`. `failure_reason`: `SIZE_MISMATCH` (set by the API at complete), `PROBE_FAILED`, `SIZE_EXCEEDED`, `PROCESSING_TIMEOUT`, `RETRIES_EXHAUSTED` (set by the worker).
+
+**Sweeper:** queue `video-maintenance`, job `sweep-videos`, scheduler `video-sweeper`, every `VIDEO_SWEEP_INTERVAL_MS`. Aborts multiparts older than `VIDEO_STALE_UPLOAD_HOURS` and removes their drafts; re-enqueues videos stuck in `processando` longer than `VIDEO_PROCESSING_TIMEOUT_MS`. Consumers (`@Processor`) are registered **only** in `WorkerModule`; the API only produces jobs.
+
+**Environment variables** (keys in `.env.example`; add new keys to `.env` too):
+
+| Variable | Dev value | Meaning |
+|----------|-----------|---------|
+| `STORAGE_INTERNAL_ENDPOINT` | `http://minio:9000` | S3 endpoint for API/worker containers |
+| `STORAGE_PUBLIC_ENDPOINT` | `http://localhost:9000` | Host used only to sign URLs for the client |
+| `STORAGE_REGION` | `us-east-1` | S3 region |
+| `STORAGE_ACCESS_KEY` / `STORAGE_SECRET_KEY` | — | S3 credentials; also MinIO root user/password in `compose.yaml` |
+| `STORAGE_BUCKET` | `streamtube-videos` | Bucket (created on boot if missing) |
+| `STORAGE_INTERNAL_URL_TTL_SECONDS` | `21600` | TTL of URLs the worker hands to FFmpeg |
+| `STORAGE_PUBLIC_URL_TTL_SECONDS` | `900` | TTL of URLs handed to the client |
+| `QUEUE_HOST` / `QUEUE_PORT` | `valkey` / `6379` | Valkey connection |
+| `QUEUE_PREFIX` | `streamtube` | BullMQ key prefix (tests use their own) |
+| `VIDEO_MAX_SIZE_BYTES` | `10737418240` | Max upload size (10 GB) |
+| `VIDEO_PART_SIZE_BYTES` | `67108864` | Multipart part size (64 MiB; e2e uses 5 MiB) |
+| `VIDEO_PROCESSING_TIMEOUT_MS` | `7200000` | Job timeout (2 h) and stuck threshold of the sweeper |
+| `VIDEO_PROCESSING_ATTEMPTS` | `3` | Attempts for transient failures |
+| `VIDEO_SWEEP_INTERVAL_MS` | `900000` | Sweeper interval (15 min) |
+| `VIDEO_STALE_UPLOAD_HOURS` | `24` | Age after which an open upload is aborted |
+| `VIDEO_SCRATCH_DIR` | `/var/tmp/streamtube` | Worker scratch dir (`video-scratch` volume) |
+
+**Tests:**
+
+```bash
+# Unit + integration, in series (real Postgres, MinIO and Valkey; suites use their own bucket and QUEUE_PREFIX)
+docker compose exec nestjs-api npm test
+docker compose exec nestjs-api npm test -- src/videos src/video-processing   # only the video suites
+
+# E2e against the Compose infrastructure — the full-flow suite needs the worker container
+docker compose up -d video-worker
+docker compose exec nestjs-api npm run test:e2e
+docker compose exec nestjs-api npm run test:e2e -- videos-upload-flow        # only the full flow
+```
+
+`test/videos-upload-flow.e2e-spec.ts` uploads a generated MP4 in several parts straight to MinIO and waits for the real `video-worker` to reach `pronto` (and `erro` / `PROBE_FAILED` for an unreadable file). It fails in `beforeAll` if no worker is connected to `video-processing`.
+
+**Worker logs** (`docker compose logs -f video-worker`):
+
+- `connected, listening on queue "video-processing"` — worker is up
+- `video <id>: processing started (attempt N)` / `video <id>: processing finished` — one job
+- `video <id>: attempt N failed (<message>); will retry` — transient failure, will retry
+- `video <id>: marked as erro (<REASON>)` — final failure, `failure_reason` recorded
+- `sweep done: N multipart upload(s) aborted, N draft(s) removed, N video(s) re-enqueued` — sweeper run
+
 ## Architecture
 
-NestJS with standard module structure. Source lives in `src/`, compiled output in `dist/`.
+NestJS with standard module structure. Source lives in `src/`, compiled output in `dist/`. Two entrypoints: `src/main.ts` (HTTP API, `AppModule`) and `src/worker.ts` (video worker, `WorkerModule`, application context with no HTTP server).
 
 - Each domain feature gets its own module (e.g., `UsersModule`, `VideosModule`) registered in `AppModule`
 - Controllers handle HTTP routing; Services hold business logic; both are scoped to their module

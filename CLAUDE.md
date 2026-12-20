@@ -16,26 +16,63 @@ This is a monorepo with two main areas:
 
 ## Architecture (C4 Container Diagram)
 
-See `docs/diagrams/software-arch.mermaid` for the full diagram. Key containers:
+See `docs/diagrams/software-arch.mermaid` for the full diagram. Key containers (Compose service name in parentheses):
 
-- **Frontend** (Next.js) → calls API via REST, streams from Object Storage
-- **API** (Nest.js) → business rules, auth, reads/writes DB, uploads to storage, publishes jobs to queue, sends emails
-- **Video Worker** (FFmpeg) → consumes jobs from queue, processes videos, updates DB and storage
-- **Database** (PostgreSQL) → users, channels, videos, comments, likes
-- **Object Storage** (S3/MinIO) → video files and thumbnails
-- **Message Queue** (TBD) → video processing job queue
-- **Email Service** (SMTP) → account confirmation and password recovery
+- **Frontend** (Next.js) → calls API via REST; uploads video parts **directly to Object Storage** through presigned URLs; streams and downloads from Object Storage through presigned URLs
+- **API** (Nest.js, `nestjs-api`) → business rules, auth, reads/writes DB; **coordinates** uploads (opens/completes the multipart upload and signs URLs — video bytes never pass through it), publishes processing jobs to the queue, sends emails
+- **Video Worker** (Nest.js + FFmpeg, `video-worker`) → consumes jobs from the queue, extracts metadata, generates the thumbnail and, when the codecs play in a browser, a faststart playback file (otherwise the original is served), updates DB and storage; also runs the periodic sweeper
+- **Database** (PostgreSQL, `db`) → users, channels, videos, comments, likes
+- **Object Storage** (MinIO, S3-compatible, `minio`) → video files and thumbnails
+- **Message Queue** (BullMQ on Valkey, `valkey`) → `video-processing` and `video-maintenance` queues
+- **Email Service** (SMTP; Mailpit in dev, `mailpit`) → account confirmation and password recovery
+
+```mermaid
+C4Container
+    title Container diagram for StreamTube
+    Person(user, "User", "Watches; uploads when authenticated")
+    Container(frontend, "Frontend", "Next.js")
+    Container(api, "API", "Nest.js", "nestjs-api")
+    Container(worker, "Video Worker", "Nest.js + FFmpeg", "video-worker")
+    ContainerDb(db, "Database", "PostgreSQL", "db")
+    ContainerDb(storage, "Object Storage", "MinIO", "minio")
+    ContainerQueue(queue, "Message Queue", "BullMQ on Valkey", "valkey")
+    System_Ext(email, "Email Service", "SMTP")
+    Rel(user, frontend, "Uses", "HTTPS")
+    Rel(frontend, api, "Calls", "REST")
+    Rel(frontend, storage, "Uploads parts / streams", "Presigned URLs")
+    Rel(api, db, "Reads/Writes")
+    Rel(api, storage, "Opens/completes multipart, signs URLs")
+    Rel(api, queue, "Publishes job")
+    Rel(api, email, "Sends email", "SMTP")
+    Rel(queue, worker, "Delivers job")
+    Rel(worker, storage, "Reads original, saves playback/thumbnail")
+    Rel(worker, db, "Updates")
+```
 
 ## Docker Networking
 
 This project runs entirely in Docker containers. When configuring connections between services (database, cache, queue, etc.), **always use the Docker Compose service name** as the host — never `localhost` or `127.0.0.1`.
 
-Inside a container, `localhost` refers to the container itself, not the host machine or other containers. Services communicate through the Docker Compose network using their service names (e.g., `db`, `nestjs-api`).
+Inside a container, `localhost` refers to the container itself, not the host machine or other containers. Services communicate through the Docker Compose network using their service names: `nestjs-api` (`3000`), `video-worker` (no port), `db` (`5432`), `mailpit` (`1025`/`8025`), `minio` (`9000` S3 API, `9001` console), `valkey` (`6379`). Compose file: `nestjs-project/compose.yaml`.
 
-- **Correct:** `DB_HOST=db` (the Compose service name)
-- **Wrong:** `DB_HOST=localhost`
+- **Correct:** `DB_HOST=db`, `QUEUE_HOST=valkey`, `STORAGE_INTERNAL_ENDPOINT=http://minio:9000` (Compose service names)
+- **Wrong:** `DB_HOST=localhost`, `QUEUE_HOST=127.0.0.1`
 
 This applies to all environment variables, configuration files, and code that references service hosts.
+
+**Single exception — `STORAGE_PUBLIC_ENDPOINT`:** it is the storage host as seen by the **client** (`http://localhost:9000` in dev) and is used only to sign presigned URLs handed to the browser, never for a container-to-container connection. SigV4 signs the host, so the URL only works on the host it was signed for. Tests that run inside the container override it to `http://minio:9000`.
+
+## Videos (phase 03)
+
+Draft → direct multipart upload → complete → queue → worker → `pronto` / `erro`:
+
+1. `POST /videos` creates the video as `rascunho` and opens a multipart upload in MinIO.
+2. The client asks the API for a presigned URL per part (`POST /videos/:id/part-urls`) and `PUT`s each part **directly to MinIO**.
+3. `POST /videos/:id/upload/complete` closes the multipart, moves the video to `processando` and publishes `process-video` on the `video-processing` queue.
+4. `video-worker` extracts metadata with FFmpeg/ffprobe, generates the thumbnail and, for browser-compatible codecs, a faststart playback file, and sets `pronto` (or `erro` with `failure_reason`). A sweeper every 15 min cleans stale drafts and re-enqueues stuck videos.
+5. `GET /videos/:slug/stream`, `/download` and `/thumbnail` redirect (`302`) to short-lived presigned URLs; streaming uses HTTP range requests on the storage.
+
+Details (endpoints, env vars, tests, worker logs): `nestjs-project/CLAUDE.md` → "Videos". Plan and decisions: [docs/phases/phase-03-videos/](docs/phases/phase-03-videos/). Troubleshooting: [docs/troubleshooting/videos.md](docs/troubleshooting/videos.md).
 
 ## Working Principles
 

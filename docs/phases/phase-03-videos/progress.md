@@ -1,7 +1,14 @@
 # phase-03-videos — Progress
 
-**Status:** in_progress
-**SIs:** 14/15 completed
+**Status:** completed
+**SIs:** 15/15 completed
+
+**Verificação final (20/12/2026, no container `nestjs-api`, com `video-worker` no ar):**
+- Unit + integration (`npx jest --runInBand --forceExit`): 49 suítes, 352 testes passando.
+- E2E (`npm run test:e2e`): 6 suítes, 66 testes passando, incluindo `videos-upload-flow.e2e-spec.ts` processado pelo container (log com `processing finished` e `marked as erro (PROBE_FAILED)`).
+- `npx tsc --noEmit`: exit 0.
+- `npx eslint src test --max-warnings 0` (sem `--fix`): 0 erros, 0 avisos.
+- `npm run build`: gera `dist/main.js` e `dist/worker.js`; o `video-worker` continuou no ar depois do build.
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -189,9 +196,15 @@
   - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.14 — Documentação do ambiente de vídeo
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** sem testes (documentação). Conferido em 20/12/2026 que os comandos documentados funcionam no ambiente atual: `docker compose ps` (db, minio e valkey `healthy`, video-worker no ar); `pg_isready` → `accepting connections`; `curl -f http://localhost:9000/minio/health/ready` → 200; `valkey-cli ping` → `PONG`; log do worker com `connected, listening on queue "video-processing"`, `processing started/finished` e `marked as erro (PROBE_FAILED)`; `valkey-cli --scan`, `llen …:wait`, `zcard …:failed`, `mc ls local/` e `mc ls --incomplete` no container `minio`; `jest --listTests src/videos src/video-processing` → 19 arquivos; `jest --config ./test/jest-e2e.json --listTests videos-upload-flow` → `test/videos-upload-flow.e2e-spec.ts`.
+- **Observations:**
+  - **Ação 3 aplicada manualmente pelo usuário (20/12/2026):** `references/external-systems.md` recebeu o texto proposto (seções "Object Storage — Real MinIO (Docker)" e "Message Queue — BullMQ on Valkey (Docker)") e a linha 23 de `artifacts/services.md` passou a dizer "real MinIO (Compose) for storage". Conferido: a única menção a filesystem no guia é a proibição explícita ("Do **not** use a local filesystem adapter"); os cinco `failure_reason` do Error Catalog e os dois casos do sweeper estão em `docs/troubleshooting/videos.md`. Registro original do bloqueio, mantido como histórico: a escrita em `.claude/skills/testing-guide-nestjs-project/references/external-systems.md` foi negada pela permissão do ambiente (execução sem interação, sem como pedir aprovação). A permissão não foi contornada. O texto pronto (seções "Object Storage — Real MinIO (Docker)" e "Message Queue — BullMQ on Valkey (Docker)", com o resto do arquivo igual) está em `/private/tmp/external-systems.proposed.md`; para aplicar: `cp /private/tmp/external-systems.proposed.md .claude/skills/testing-guide-nestjs-project/references/external-systems.md`. Também falta trocar, em `.claude/skills/testing-guide-nestjs-project/artifacts/services.md` (linha 23), "local filesystem for storage" por "real MinIO for storage", senão o critério "o guia não recomenda mais filesystem local" não é atendido. Depois disso o SI pode ser marcado `completed` e a verificação final rodada.
+  - **Ação 1 (`nestjs-project/CLAUDE.md`):** serviços `video-worker`, `mailpit`, `minio` (`9000`/`9001`) e `valkey` (`6379`); verificações de prontidão (MinIO, Valkey e a linha `listening on queue` do worker); `start:worker` / `start:worker:dev` e a saída separada em `dist-worker/` (`tsconfig.worker.json`, por causa do `deleteOutDir: true`); regra do `STORAGE_PUBLIC_ENDPOINT` como único host fora do Compose (TD-12). Também resolve a observação do SI-03.0: o texto não manda mais `npm test -- --runInBand` (o script já tem `--runInBand`) nem diz que o `test:e2e` estava "already configured"; entrou o aviso de não rodar `npm test` e `test:e2e` ao mesmo tempo.
+  - **Ação 2:** `docs/troubleshooting/videos.md` criado: host diferente na URL pré-assinada (SigV4), rascunho parado (sweeper, 24 h), `processando` parado (re-enfileiramento após 2 h), os cinco `failure_reason` do Error Catalog e como inspecionar filas (chaves BullMQ no Valkey) e bucket (`mc` no container `minio`, console `:9001`).
+  - **Itens 4 e 5 vieram do enunciado do desafio, não do plano.** Item 4 (`CLAUDE.md` da raiz): lista de containers com os nomes de serviço do Compose, diagrama C4 em Mermaid embutido, seção Docker Networking com todos os serviços e portas e a exceção do `STORAGE_PUBLIC_ENDPOINT`, a frase "uploads to storage" trocada por "coordinates uploads … video bytes never pass through it", e a seção "Videos (phase 03)" com o fluxo e os links para `docs/phases/phase-03-videos/` e `docs/troubleshooting/videos.md`. Item 5 (`nestjs-project/CLAUDE.md`): seção "Videos" com o fluxo (rascunho → multipart direto → complete → fila → worker → pronto/erro), tabela dos 8 endpoints (conferidos no `videos.controller.ts`), status e `failure_reason`, sweeper, tabela das variáveis novas (conferidas no `.env.example`), comandos de teste (unit/integration em série; e2e com o `video-worker` no ar) e as linhas de log do worker (conferidas no `video-processing.consumer.ts` e no `video-sweeper.service.ts`).
+  - **Diagrama completo:** além do resumo no `CLAUDE.md` da raiz, `docs/diagrams/software-arch.mermaid` foi atualizado do mesmo jeito (MinIO, BullMQ on Valkey, nomes de serviço, upload direto por URL pré-assinada), porque o `CLAUDE.md` aponta para ele e ficaria divergente.
+  - **Deliverables do plano:** a linha "terminando sem `--forceExit`" do plano continua valendo para o `npm test`; a execução pediu `--runInBand --forceExit` só para a verificação final, que ainda não rodou.
 
   - **Correção na revisão do SI-03.10 (dist compartilhado):** `nestjs-api` e `video-worker` rodavam `nest start --watch` sobre o mesmo `dist/`, com `deleteOutDir: true`. A recompilação de um apagava a saída do outro, e o log do worker mostrou uma queda real (`npm error command sh -c nest start --watch --entryFile worker`). O worker de desenvolvimento passou a compilar para `dist-worker/` (`tsconfig.worker.json`, `start:worker:dev --path tsconfig.worker.json`), que entrou no `.gitignore` e no exclude do `tsconfig.build.json`. O `start:worker` de produção continua `node dist/worker`, a partir de um build único. Verificado: `npm run build` no `nestjs-api` não derruba mais o worker (que segue `listening on queue "video-processing"`). Suíte com 300 testes, e2e com 59, tsc e lint verdes.
 

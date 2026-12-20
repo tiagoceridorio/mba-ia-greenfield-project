@@ -6,11 +6,11 @@ C4Container
 
     Container_Boundary(c1, "StreamTube") {
         Container(frontend, "Frontend", "Next.js", "Platform interface")
-        Container(api, "API", "Nest.js", "Business rules and authentication")
-        Container(worker, "Video Worker", "FFmpeg", "Processes videos in background")
-        ContainerDb(db, "Database", "PostgreSQL", "Users, channels, videos, comments, likes")
-        ContainerDb(storage, "Object Storage", "S3 or MinIO", "Video files and thumbnails")
-        ContainerQueue(queue, "Message Queue", "TBD", "Enqueues video processing jobs")
+        Container(api, "API", "Nest.js (nestjs-api)", "Business rules, authentication, upload coordination")
+        Container(worker, "Video Worker", "Nest.js + FFmpeg (video-worker)", "Processes videos in background; periodic sweeper")
+        ContainerDb(db, "Database", "PostgreSQL (db)", "Users, channels, videos, comments, likes")
+        ContainerDb(storage, "Object Storage", "MinIO, S3-compatible (minio)", "Video files and thumbnails")
+        ContainerQueue(queue, "Message Queue", "BullMQ on Valkey (valkey)", "video-processing and video-maintenance queues")
     }
 
     System_Ext(email, "Email Service", "Account confirmation and password recovery")
@@ -18,15 +18,15 @@ C4Container
     Rel(anonUser, frontend, "Uses", "HTTPS")
     Rel(authUser, frontend, "Uses", "HTTPS")
     Rel(frontend, api, "Calls", "REST")
-    Rel(frontend, storage, "Streams", "HTTPS")
+    Rel(frontend, storage, "Uploads parts / streams", "Presigned URLs")
 
     Rel(api, db, "Reads/Writes")
-    Rel(api, storage, "Uploads")
+    Rel(api, storage, "Opens/completes multipart, signs URLs")
     Rel(api, queue, "Publishes job")
     Rel(api, email, "Sends email", "SMTP")
 
     Rel(queue, worker, "Delivers job")
-    Rel(worker, storage, "Reads/Saves")
+    Rel(worker, storage, "Reads original, saves playback/thumbnail")
     Rel(worker, db, "Updates")
 
     UpdateElementStyle(anonUser, $bgColor="#37474F", $fontColor="#ECEFF1", $borderColor="#78909C")
