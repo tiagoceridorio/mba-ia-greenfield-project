@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 5/15 completed
+**SIs:** 6/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -61,9 +61,19 @@
   - O spec de compilação `videos.module.spec.ts` abre conexão com o banco, como o `channels.module.spec.ts` que já existia; o sufixo `.spec.ts` segue o plano.
 
 ### SI-03.5 — Fila BullMQ e produtor de processamento
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 9 passing — `queue.module.spec.ts` 1 + `video-processing.queue.integration-spec.ts` 7 (Valkey real do Compose, host `valkey:6379`, `QUEUE_PREFIX` `streamtube-it-queue-<uuid>` por execução, `obliterate({ force: true })` das duas filas no `afterAll`; depois da execução `valkey-cli --scan --pattern 'streamtube-it-queue-*'` volta vazio) + `videos.module.spec.ts` 1 (ajustado). Conferido também em 20/12/2026 no container: `npx tsc --noEmit` exit 0; `npx eslint '{src,apps,libs,test}/**/*.ts' --max-warnings 0` sem erros nem avisos; `npx jest --runInBand --forceExit` 29 suítes / 191 testes; `npm run test:e2e` 3 suítes / 52 testes; `npm run build` ok e `require('./dist/app.module.js')` carrega no Node 25.
+- **Observations:**
+  - **`ioredis` instalado (não previsto no plano):** no BullMQ 6 o `ioredis` deixou de ser dependência direta e virou peer opcional; sem ele, `Queue`/`Worker` falham com "BullMQ could not load the optional 'ioredis' package". Instalado `ioredis@5.11.1` com `--save-exact`. A 6.2.0 (última) não serve: o `typeorm@0.3.28` declara peer opcional `ioredis ^5.0.4` e o npm recusa (ERESOLVE); a 5.11.1 atende `>=5.0.0` do BullMQ e `^5.0.4` do TypeORM, e `npm ls ioredis` mostra uma cópia só (deduped).
+  - **Jest e o `@nestjs/bullmq` 12 só-ESM:** `@nestjs/bullmq@12.0.2` e `@nestjs/bull-shared` são `"type": "module"` (o `exports.require` também aponta para ESM). O Node 25 carrega via `require(esm)` (o build roda), mas o Jest não, e qualquer suíte que importe o `QueueModule`/`AppModule` quebrava com `Unexpected token 'export'`. No `package.json` (jest) e no `test/jest-e2e.json`: `transformIgnorePatterns` deixa passar só esses dois pacotes, e uma entrada de `transform` dedicada a eles usa `ts-jest` com `allowJs`, `module: commonjs` e `moduleResolution: node10`. A entrada genérica `^.+\.(t|j)s$` ficou igual.
+  - **Correção na revisão do SI-03.5 (versões da fila):** o par `@nestjs/bullmq@12` (só ESM) + `bullmq@6` (sem `ioredis` embutido) exigia `ioredis` explícito e transform do Jest para pacotes de `node_modules`. Na revisão, troquei para `@nestjs/bullmq@11.0.5`, mesma linha major do Nest da aplicação, CommonJS, peer `bullmq ^3…^6`, e `bullmq@5.81.6`, que já traz `ioredis@5.11.1` como dependência. Com isso saíram o `ioredis` explícito e os dois ajustes de Jest (`package.json` e `test/jest-e2e.json` voltaram ao que eram). APIs usadas pelo plano (`Queue`, `Worker`, `upsertJobScheduler`, `UnrecoverableError`) existem no BullMQ 5. Verificado no container: 191 testes, 52 e2e, tsc, lint e build verdes.
+  - **`QueueModule`** usa `imports: [ConfigModule.forFeature(queueConfig)]` dentro do `forRootAsync` (e não `ConfigModule` puro), no mesmo padrão do `StorageModule`: assim o módulo compila sozinho no teste e `overrideProvider(queueConfig.KEY)` troca o prefixo. Registrado no `AppModule`. O `VideoQueueModule` importa `ConfigModule.forFeature(videoConfig)` para ler `processingAttempts` (`VIDEO_PROCESSING_ATTEMPTS`).
+  - **`videos.module.spec.ts` (SI-03.4) ajustado:** agora que o `VideosModule` importa o `VideoQueueModule`, o teste de compilação também importa o `QueueModule`. Sem ele, o `registerQueue` cai na configuração padrão do BullMQ (`localhost:6379`) e a conexão falha dentro do container.
+  - **Constantes a mais** em `video-queue.constants.ts`: `VIDEO_PROCESSING_BACKOFF_DELAY_MS = 10000`, `VIDEO_PROCESSING_FAILED_JOBS_KEPT = 1000` e a interface `ProcessVideoJobData`, para não repetir os literais no consumer (SI-03.10).
+  - **Estado `active` no teste:** um `Worker` manual (`processor = null`, `autorun: false`) puxa o job com `getNextJob(token)`; o estado `failed` vem de `moveToFailed(new UnrecoverableError(...))`, porque com `attempts = 3` um erro comum leva o job a `delayed` e não a `failed`.
+  - **`localhost` no `.env`:** a regra de aceite vale para a conexão da fila (`QUEUE_HOST=valkey`); o `.env` ainda tem `STORAGE_PUBLIC_ENDPOINT=http://localhost:9000`, que é a URL pública que o navegador usa (SI-03.3), não uma conexão entre containers.
+  - Fora do escopo: `database.config.ts`/`env.validation.ts` usam `localhost` como padrão de `DB_HOST` quando a variável falta, contra a regra de rede Docker do `CLAUDE.md`; o `.env` define `DB_HOST=db`, então nada quebra hoje. Fica como tarefa separada.
+  - Fora do escopo: o `npm install` segue reportando vulnerabilidades do `npm audit` (já registrado no SI-03.1).
 
 ### SI-03.6 — Orquestração do upload no VideosService
 - **Status:** pending
