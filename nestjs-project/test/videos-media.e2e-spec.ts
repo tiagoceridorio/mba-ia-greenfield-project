@@ -1,5 +1,6 @@
 import { getQueueToken } from '@nestjs/bullmq';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { ThrottlerStorage, ThrottlerStorageService } from '@nestjs/throttler';
 import type { Queue } from 'bullmq';
@@ -11,6 +12,7 @@ import { AppModule } from '../src/app.module';
 import { AuthService } from '../src/auth/auth.service';
 import { DomainExceptionFilter } from '../src/common/filters/domain-exception.filter';
 import { ValidationExceptionFilter } from '../src/common/filters/validation-exception.filter';
+import storageConfig from '../src/config/storage.config';
 import { StorageService } from '../src/storage/storage.service';
 import { cleanAllTables } from '../src/test/create-test-data-source';
 import { Video, VideoStatus } from '../src/videos/entities/video.entity';
@@ -26,8 +28,6 @@ import {
 import type { ErrorResponse, LoginResponse } from './types/auth-responses';
 import type { VideoUploadSessionResponse } from './types/video-responses';
 
-/** The test runs inside `nestjs-api`; presigned URLs must resolve here. */
-const STORAGE_PUBLIC_ENDPOINT = 'http://minio:9000';
 const MEDIA_BYTES = 4096;
 /** Minimal JPEG framing (SOI … EOI); the storage only needs non-empty bytes. */
 const THUMBNAIL_BYTES = Buffer.concat([
@@ -53,6 +53,7 @@ describe('Video media endpoints (e2e)', () => {
   let app: INestApplication<App>;
   let dataSource: DataSource;
   let storage: StorageService;
+  let storageOrigin: string;
   let throttlerStorage: ThrottlerStorageService;
   let ownerToken: string;
   let otherToken: string;
@@ -154,7 +155,6 @@ describe('Video media endpoints (e2e)', () => {
   }
 
   beforeAll(async () => {
-    process.env.STORAGE_PUBLIC_ENDPOINT = STORAGE_PUBLIC_ENDPOINT;
     // Own bucket and queue prefix, so the run never touches development data.
     process.env.STORAGE_BUCKET = 'streamtube-videos-e2e';
     process.env.QUEUE_PREFIX = `streamtube-e2e-media-${randomUUID()}`;
@@ -179,6 +179,11 @@ describe('Video media endpoints (e2e)', () => {
 
     dataSource = moduleFixture.get(DataSource);
     storage = moduleFixture.get(StorageService);
+    // Public endpoint set by test/setup-e2e-env.ts, read back from the config.
+    storageOrigin = new URL(
+      moduleFixture.get<ConfigType<typeof storageConfig>>(storageConfig.KEY)
+        .publicEndpoint,
+    ).origin;
     throttlerStorage =
       moduleFixture.get<ThrottlerStorageService>(ThrottlerStorage);
   }, 30000);
@@ -234,7 +239,7 @@ describe('Video media endpoints (e2e)', () => {
 
     expect(res.headers['cache-control']).toBe('no-store');
     const location = new URL(res.headers.location);
-    expect(location.origin).toBe(new URL(STORAGE_PUBLIC_ENDPOINT).origin);
+    expect(location.origin).toBe(storageOrigin);
     expect(location.pathname).toContain(`/${playbackObjectKey(video.id)}`);
 
     const media = await fetch(location, {

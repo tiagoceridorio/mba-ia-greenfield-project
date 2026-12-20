@@ -15,6 +15,7 @@ import { AppModule } from '../src/app.module';
 import { AuthService } from '../src/auth/auth.service';
 import { DomainExceptionFilter } from '../src/common/filters/domain-exception.filter';
 import { ValidationExceptionFilter } from '../src/common/filters/validation-exception.filter';
+import storageConfig from '../src/config/storage.config';
 import videoConfig from '../src/config/video.config';
 import { StorageService } from '../src/storage/storage.service';
 import { buildSwaggerDocument } from '../src/swagger/swagger-document';
@@ -32,8 +33,6 @@ import type {
   VideoUploadSessionResponse,
 } from './types/video-responses';
 
-/** The test runs inside `nestjs-api`; presigned URLs must resolve here. */
-const STORAGE_PUBLIC_ENDPOINT = 'http://minio:9000';
 const MAX_VIDEO_BYTES = 10737418240;
 /** One part only (below the configured part size), so a single PUT completes it. */
 const SMALL_VIDEO_BYTES = 1048576;
@@ -62,6 +61,7 @@ describe('Videos upload & read (e2e)', () => {
   let storage: StorageService;
   let throttlerStorage: ThrottlerStorageService;
   let partSize: number;
+  let storageOrigin: string;
   let ownerToken: string;
   let otherToken: string;
   const createdVideoIds: string[] = [];
@@ -129,7 +129,6 @@ describe('Videos upload & read (e2e)', () => {
   }
 
   beforeAll(async () => {
-    process.env.STORAGE_PUBLIC_ENDPOINT = STORAGE_PUBLIC_ENDPOINT;
     // Own bucket and queue prefix, so the run never touches development data.
     process.env.STORAGE_BUCKET = 'streamtube-videos-e2e';
     process.env.QUEUE_PREFIX = `streamtube-e2e-queue-${randomUUID()}`;
@@ -163,6 +162,11 @@ describe('Videos upload & read (e2e)', () => {
     partSize = moduleFixture.get<ConfigType<typeof videoConfig>>(
       videoConfig.KEY,
     ).partSizeBytes;
+    // Public endpoint set by test/setup-e2e-env.ts, read back from the config.
+    storageOrigin = new URL(
+      moduleFixture.get<ConfigType<typeof storageConfig>>(storageConfig.KEY)
+        .publicEndpoint,
+    ).origin;
   }, 30000);
 
   beforeEach(async () => {
@@ -276,9 +280,7 @@ describe('Videos upload & read (e2e)', () => {
       content_length: partSize,
       expires_in: 900,
     });
-    expect(new URL(body.url).origin).toBe(
-      new URL(STORAGE_PUBLIC_ENDPOINT).origin,
-    );
+    expect(new URL(body.url).origin).toBe(storageOrigin);
 
     const beyond = await signPart(
       ownerToken,

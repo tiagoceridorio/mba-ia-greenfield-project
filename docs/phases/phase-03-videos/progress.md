@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 13/15 completed
+**SIs:** 14/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -174,9 +174,19 @@
   - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.13 — E2E do fluxo completo contra a infraestrutura do Compose
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** `test/videos-upload-flow.e2e-spec.ts` 2 passing (fluxo completo → `pronto`; arquivo ilegível → `erro` / `PROBE_FAILED`), junto com `videos.e2e-spec.ts` 7 e `videos-media.e2e-spec.ts` 5 (os asserts de `part_size` seguem verdes com `VIDEO_PART_SIZE_BYTES=5242880`). Conferido em 20/12/2026 no container: `npm run test:e2e` 6 suítes / 66 testes, sem `--forceExit`, e o Jest terminou sozinho (~8 s); `npx tsc --noEmit` exit 0; `npx eslint test/ --max-warnings 0` sem erros nem avisos. Depois da execução a tabela `videos` está vazia e `streamtube:video-processing` só guarda as chaves de metadados do BullMQ (`meta`, `id`, `events`, `stalled-check`), sem job; `failed` tem 0 itens.
+- **Observations:**
+  - **Worker do container, não em processo (divergência do plano, segue o TD-15 e o pedido):** o plano pedia o `WorkerModule` em processo e `QUEUE_PREFIX=streamtube-e2e` para o `video-worker` do Compose não consumir os jobs, mas a decisão do `phase-03-videos/TD-15` é a opção C ("full-flow e2e with the worker container"), e o pedido desta execução também pede o container. O spec usa o mesmo banco (`streamtube`), o mesmo bucket (`STORAGE_BUCKET=streamtube-videos`) e o mesmo prefixo (`QUEUE_PREFIX=streamtube`) do container, todos lidos do `.env`. Assim, quem processa é o `video-worker` de verdade. O `beforeAll` falha com uma mensagem clara (`docker compose up -d video-worker`) se `getWorkersCount()` da fila `video-processing` for 0. Como a API não registra consumer, o vídeo só chega a `pronto` se o container o processar.
+  - **Prefixo de fila próprio não foi necessário:** fazer o container consumir um prefixo só do e2e exigiria um segundo serviço de worker (`QUEUE_PREFIX`/`STORAGE_BUCKET` próprios). O sweeper desse serviço rodaria sobre o mesmo banco de dev, e um vídeo de dev preso em `processando` seria re-enfileirado no prefixo do e2e e processado com o bucket errado. Em vez disso, o spec usa a fila do container e, no `afterAll`, **não** faz `obliterate`: isso apagaria jobs de dev e o scheduler do sweeper (`video-maintenance`). Remove só os próprios jobs (`queue.remove(videoId)`, porque o id do job é o id do vídeo), os objetos `original`/`playback.mp4`/`thumbnail.jpg` de cada vídeo, os multiparts pendentes e as linhas (`cleanAllTables`, como os outros e2e). Por isso também não entraram `QUEUE_PREFIX` nem `VIDEO_SCRATCH_DIR` no `test/setup-e2e-env.ts`: os outros e2e já definem o próprio prefixo por execução, e o scratch é o do container.
+  - **`test/setup-e2e-env.ts`** (em `setupFiles`, depois de `dotenv/config`): `STORAGE_PUBLIC_ENDPOINT=http://minio:9000` e `VIDEO_PART_SIZE_BYTES=5242880`. A linha local `process.env.STORAGE_PUBLIC_ENDPOINT = …` e a constante `STORAGE_PUBLIC_ENDPOINT` saíram de `videos.e2e-spec.ts` e `videos-media.e2e-spec.ts`. A origem esperada nos asserts agora vem do `storageConfig` do app (`publicEndpoint`). O dev worker continua compilando em `dist-worker/`, sem mudança.
+  - **Fixture:** `test/support/video-fixture.ts` gera com `ffmpeg -f lavfi` um MP4 H.264/AAC de 5 s, 640x360, com ruído (`geq=random(1)*255`) para o encoder não comprimir. Assim o arquivo passa de 10 MiB e o teste confere `part_count ≥ 2` e `part_count = ceil(tamanho / part_size)`. O arquivo ilegível tem 1 MiB de bytes aleatórios com nome `.mp4`. Os dois ficam numa pasta temporária, que é apagada no `afterAll`, e nenhum binário foi versionado.
+  - **Upload direto ao storage:** cada parte vai por `fetch` `PUT` na URL assinada, com corpo do tamanho exato de `content_length`. O teste confere que toda URL de parte tem a origem do storage e que `videos/{id}/original` tem o tamanho do fixture (`headObject`). O critério "nenhum byte passa pela API" é medido por um middleware em `test/support/e2e-app.ts`, que registra o tamanho do corpo de toda requisição recebida pela API (`Content-Length`, ou contado no stream quando é chunked). Nenhuma passa de 1 KB.
+  - **`test/support/e2e-app.ts`** sobe só a API (`AppModule` + pipes/filtros do `main.ts`) e cria e confirma um usuário (registro → confirmação → login). Não sobe worker, pelo motivo da primeira observação. Os e2e anteriores não foram migrados para esse helper; fica como tarefa separada, se quiser.
+  - **Slugs diferentes:** o segundo teste confere que os dois vídeos enviados na suíte (o válido e o ilegível) têm `slug`s distintos. O teste depende da ordem dos `it` (o Jest roda em sequência).
+  - **Sem log por job no worker:** o `VideoProcessingConsumer` não registra sucesso nem `markFailed` bem-sucedido, então `docker compose logs video-worker` não mostra os jobs do e2e. A prova de que o container processou é o status chegar a `pronto`/`erro` com o worker conectado. Um log por job concluído ajudaria no troubleshooting (SI-03.14 ou tarefa separada).
+  - **Sem variável nova:** nenhuma chave entrou no `.env.example`, então o `.env` não mudou. Sem dependência nova, nem Context7 além do BullMQ (`queue.remove(id)` e `getWorkersCount()` na 5.81.x).
+  - **Lista de tarefas:** a lista persistente (`TaskCreate`) não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.14 — Documentação do ambiente de vídeo
 - **Status:** pending
@@ -184,3 +194,5 @@
 - **Observations:** none
 
   - **Correção na revisão do SI-03.10 (dist compartilhado):** `nestjs-api` e `video-worker` rodavam `nest start --watch` sobre o mesmo `dist/`, com `deleteOutDir: true`. A recompilação de um apagava a saída do outro, e o log do worker mostrou uma queda real (`npm error command sh -c nest start --watch --entryFile worker`). O worker de desenvolvimento passou a compilar para `dist-worker/` (`tsconfig.worker.json`, `start:worker:dev --path tsconfig.worker.json`), que entrou no `.gitignore` e no exclude do `tsconfig.build.json`. O `start:worker` de produção continua `node dist/worker`, a partir de um build único. Verificado: `npm run build` no `nestjs-api` não derruba mais o worker (que segue `listening on queue "video-processing"`). Suíte com 300 testes, e2e com 59, tsc e lint verdes.
+
+  - **Correção na revisão do SI-03.13 (logs do worker):** o worker só registrava a conexão e as falhas ao marcar `erro`, então um processamento bem-sucedido não aparecia em `docker compose logs video-worker`. O `VideoProcessingConsumer` ganhou os eventos `active` («processing started (attempt N)») e `completed` («processing finished»). O `failed` passou a avisar com o motivo («marked as erro (REASON)») ou que vai tentar de novo («will retry»). Entraram 3 testes unitários. Verificado no e2e do fluxo completo: o log do container mostra um vídeo indo de started a finished, e o ilegível como `marked as erro (PROBE_FAILED)`. Suíte com 352 testes, e2e com 66 (terminou sem `--forceExit`), tsc e lint verdes.

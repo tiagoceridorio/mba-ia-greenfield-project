@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { type Job, UnrecoverableError } from 'bullmq';
@@ -200,6 +201,48 @@ describe('VideoProcessingConsumer', () => {
           new UnrecoverableError(VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED),
         ),
       ).resolves.toBeUndefined();
+    });
+  });
+
+  describe('job lifecycle logs', () => {
+    it('should log when a job starts, with the 1-based attempt number', () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+      const job = buildJob(1);
+
+      consumer.onActive(job);
+
+      expect(logSpy).toHaveBeenCalledWith(
+        `video ${job.data.videoId}: processing started (attempt 2)`,
+      );
+      logSpy.mockRestore();
+    });
+
+    it('should log when a job finishes', () => {
+      const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+      const job = buildJob(0);
+
+      consumer.onCompleted(job);
+
+      expect(logSpy).toHaveBeenCalledWith(
+        `video ${job.data.videoId}: processing finished`,
+      );
+      logSpy.mockRestore();
+    });
+
+    it('should warn with the reason when a job fails for good', async () => {
+      const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      markFailedMock.mockResolvedValue();
+      const job = buildJob(0);
+
+      await consumer.onFailed(
+        job,
+        new UnrecoverableError(VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED),
+      );
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        `video ${job.data.videoId}: marked as erro (${VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED})`,
+      );
+      warnSpy.mockRestore();
     });
   });
 });

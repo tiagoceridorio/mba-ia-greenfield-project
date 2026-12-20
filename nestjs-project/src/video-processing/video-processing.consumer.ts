@@ -90,7 +90,13 @@ export class VideoProcessingConsumer extends WorkerHost {
   ): Promise<void> {
     if (!job) return;
     const reason = this.finalFailureReason(job, error);
-    if (!reason) return;
+    if (!reason) {
+      this.logger.warn(
+        `video ${job.data.videoId}: attempt ${job.attemptsMade} failed (${error.message}); will retry`,
+      );
+      return;
+    }
+    this.logger.warn(`video ${job.data.videoId}: marked as erro (${reason})`);
     try {
       await this.processing.markFailed(job.data.videoId, reason);
     } catch (markError) {
@@ -101,6 +107,18 @@ export class VideoProcessingConsumer extends WorkerHost {
         markError instanceof Error ? markError.stack : String(markError),
       );
     }
+  }
+
+  @OnWorkerEvent('active')
+  onActive(job: Job<ProcessVideoJobData>): void {
+    this.logger.log(
+      `video ${job.data.videoId}: processing started (attempt ${job.attemptsMade + 1})`,
+    );
+  }
+
+  @OnWorkerEvent('completed')
+  onCompleted(job: Job<ProcessVideoJobData>): void {
+    this.logger.log(`video ${job.data.videoId}: processing finished`);
   }
 
   @OnWorkerEvent('ready')
