@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 4/15 completed
+**SIs:** 5/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -49,9 +49,16 @@
   - **Dados de teste no MinIO:** a integração usa o bucket `streamtube-storage-it` (criado pelo próprio bootstrap e mantido entre execuções), com chaves sob `it-storage/<uuid>/` apagadas e multiparts abortados no `afterAll`; o teste de bootstrap cria um bucket `streamtube-it-<uuid>` e o remove no fim. O bucket de desenvolvimento `streamtube-videos` não é tocado.
 
 ### SI-03.4 — Entidade Video e migration
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 12 passing — `video.entity.integration-spec.ts` 9 + `videos.module.spec.ts` 1 + `migrations.integration-spec.ts` 2 (agora 3 migrations / 5 tabelas; o revert desfaz `CreateVideos` e confere que `videos` e `videos_status_enum` somem e que as tabelas de token ficam), rodados 2× com o mesmo resultado. Conferido também em 20/12/2026 no container: `npx tsc --noEmit` exit 0; `npx eslint '{src,apps,libs,test}/**/*.ts' --max-warnings 0` sem erros nem avisos; `npm test -- --runInBand --forceExit` 27 suítes / 183 testes; `npm run test:e2e` 3 suítes / 52 testes; `npm run migration:run` → `migration:revert` no banco de dev remove a tabela `videos` e o tipo `videos_status_enum`, e um novo `migration:run` recria os dois.
+- **Observations:**
+  - **Migration gerada** com `npm run migration:generate -- src/database/migrations/CreateVideos` no container → `1797797175786-CreateVideos.ts` (classe `CreateVideos1797797175786`), formatada com Prettier e sem edição manual do SQL. Revisada: `CREATE TYPE videos_status_enum`, `CHECK` `CHK_videos_declared_size_bytes` (`> 0 AND <= 10737418240`), unique de `slug`, FK `channel_id → channels.id ON DELETE CASCADE`, índices `IDX_videos_channel_id`, `IDX_videos_status_processing_started_at` e o parcial `IDX_videos_pending_upload_created_at ... WHERE "upload_id" IS NOT NULL`; o `down` apaga FK, índices, tabela e tipo. Nomes explícitos no `@Check`/`@Index` para o SQL ficar legível.
+  - **`enumName` removido:** com `enumName: 'videos_status_enum'` explícito, `typeorm schema:log` acusava uma recriação falsa do tipo e do índice `(status, processing_started_at)`. O TypeORM só preenche `enumName` ao ler o banco quando o nome difere do padrão `<tabela>_<coluna>_enum`, então a comparação dava diferença, e a próxima `migration:generate` sairia com esses ALTERs. O nome padrão já é `videos_status_enum`. Sem a opção, `schema:log` diz que o schema está em dia.
+  - **Sem relação inversa em `Channel`:** a regra `.claude/rules/nestjs-entities.md` pede os dois lados da relação, mas o plano (`### Data Model → Video → Relations`) manda não tocar em `Channel` nesta fase; ficou só o `ManyToOne` em `Video`.
+  - **`timestamptz`** em `processing_started_at`, `created_at` e `updated_at`, como no Data Model; as tabelas antigas usam `timestamp` sem fuso. A diferença foi mantida de propósito.
+  - **`VideosModule`** só importa `TypeOrmModule.forFeature([Video])`, sem `exports` por enquanto (a regra de módulos diz para não exportar por padrão); os SIs seguintes acrescentam serviço e exports conforme precisarem. Registrado no `AppModule`. `MAX_VIDEO_SIZE_BYTES` (10GB) é exportado de `video.entity.ts` e usado no `@Check`.
+  - **`cleanAllTables`** agora apaga `videos` antes de `channels`. Isso exige que a tabela `videos` exista no banco de teste, que é o mesmo banco de dev: num banco novo, a migration precisa rodar antes (o `afterAll` do spec de migrations e o `migration:run` cuidam disso).
+  - O spec de compilação `videos.module.spec.ts` abre conexão com o banco, como o `channels.module.spec.ts` que já existia; o sufixo `.spec.ts` segue o plano.
 
 ### SI-03.5 — Fila BullMQ e produtor de processamento
 - **Status:** pending
