@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 9/15 completed
+**SIs:** 10/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -119,9 +119,18 @@
   - **Sem teste de compilação do módulo:** o plano não pede um para o `FfmpegModule`, que não tem imports configurados; a integração já compila o módulo junto com o `StorageModule`.
 
 ### SI-03.9 — Política de processamento do vídeo (VideoProcessingService)
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 42 passing — `playback-policy.spec.ts` 14 + `video-processing.service.spec.ts` 14 + `video-processing.module.spec.ts` 1 + `scratch-directory.integration-spec.ts` 8 + `video-processing.service.integration-spec.ts` 5 (Postgres, MinIO e ffmpeg reais do Compose; fixtures H.264/AAC em MP4 e VP9/Opus em WebM gerados com `ffmpeg` no `beforeAll`), com `--runInBand`, e o Jest terminou sozinho. Conferido no container: `npx tsc --noEmit` exit 0; `npx eslint 'src/video-processing/**/*.ts' src/videos/videos.constants.ts --max-warnings 0` sem erros nem avisos.
+- **Observations:**
+  - **Sem dependência nova e sem Context7:** o SI usa só APIs que o projeto já usa (`fs/promises`, `Repository.update`/`findOneBy`, `StorageService`, `FfmpegService`).
+  - **`thumbnailOffsetSeconds(null)` = 0:** com duração desconhecida (ou 0, negativa ou não finita) a thumbnail sai do primeiro frame, porque um `-ss` depois do fim do arquivo não gera frame nenhum. Com duração conhecida vale `min(1, duration / 2)`.
+  - **Regra do TD-07 aplicada:** codec incompatível não é erro. O vídeo vai para `pronto` com `playback_key = null`, `playback_compatible = false` e `mime_type` = `ContentType` do original (ou `null` se o objeto não tiver). `VideoProcessingFailure` só sai com `SIZE_EXCEEDED` (tamanho real > 10737418240, conferido antes do `ffprobe`; 10GB exatos passa) ou `PROBE_FAILED`.
+  - **O que vira `PROBE_FAILED`:** só `ProcessFailedError` (o `ffprobe` saiu com código ≠ 0) e `ProbeParseError` (JSON inválido ou sem stream de vídeo), com o erro original em `cause`. `ProcessAbortedError` (timeout do consumer) e erros de `spawn` passam como estão, para o SI-03.10 tratar como timeout ou falha transitória. Erros depois do probe (upload, thumbnail, banco) também passam como estão e são retentados.
+  - **Escrita única:** os metadados, `size_bytes` (do `HeadObject`), as chaves, `failure_reason = null` e `status = 'pronto'` vão num único `update({ id, status: 'processando' }, …)`. Se outro processo já mudou o status, a escrita não afeta linha nenhuma.
+  - **`ScratchDirectory.create` limpa antes de criar:** se uma tentativa com o mesmo número caiu e deixou arquivos, a pasta começa vazia. `removeAll` esvazia `VIDEO_SCRATCH_DIR` mas mantém a raiz, que pode ser um volume montado, e não falha se a raiz não existe. `VIDEO_SCRATCH_DIR` já estava no `.env.example` e no `.env` desde o SI-03.1, então não entrou variável nova.
+  - **Chaves de objeto:** `playbackObjectKey(id)` e `thumbnailObjectKey(id)` foram adicionadas a `src/videos/videos.constants.ts`, ao lado de `originalObjectKey`, porque o SI-03.12 vai usar as mesmas chaves. Codecs aceitos, MIME types, nomes dos arquivos de scratch e os motivos de falha ficaram em `src/video-processing/video-processing.constants.ts`.
+  - **Unit test do serviço:** `fs/promises.readFile` é mockado (a thumbnail lida do scratch), para o teste não tocar no disco. O `VideoProcessingModule` ainda não é importado por ninguém; o `WorkerModule` do SI-03.10 é quem vai importá-lo.
+  - **Avisos já existentes na saída do Jest, sem relação com este SI:** `--localstorage-file was provided without a valid path` (Node) e o `DeprecationWarning` do `pg` sobre `client.query()` concorrente nas suítes de integração.
 
 ### SI-03.10 — Worker de processamento (consumer, entrypoint e container)
 - **Status:** pending

@@ -5,6 +5,15 @@ export function originalObjectKey(videoId: string): string {
   return `${VIDEO_STORAGE_PREFIX}${videoId}/original`;
 }
 
+/** Faststart rendition; exists only when the original plays in browsers. */
+export function playbackObjectKey(videoId: string): string {
+  return `${VIDEO_STORAGE_PREFIX}${videoId}/playback.mp4`;
+}
+
+export function thumbnailObjectKey(videoId: string): string {
+  return `${VIDEO_STORAGE_PREFIX}${videoId}/thumbnail.jpg`;
+}
+
 /** Shape of a video slug: 11 URL-safe characters (see `slug.util.ts`). */
 export const VIDEO_SLUG_PATTERN = /^[A-Za-z0-9_-]{11}$/;
 
