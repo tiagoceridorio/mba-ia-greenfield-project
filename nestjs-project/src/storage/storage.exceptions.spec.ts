@@ -6,6 +6,7 @@ import {
 } from '@aws-sdk/client-s3';
 import {
   MediaNotFoundException,
+  StorageTimeoutException,
   translateStorageError,
   UploadNotFoundException,
 } from './storage.exceptions';
@@ -67,5 +68,47 @@ describe('translateStorageError', () => {
     });
 
     expect(translateStorageError(original)).toBe(original);
+  });
+
+  describe('with the signal the request was sent with', () => {
+    function abortError(): Error {
+      return Object.assign(new Error('Request aborted'), {
+        name: 'AbortError',
+      });
+    }
+
+    it('should map an abort caused by AbortSignal.timeout to STORAGE_TIMEOUT (503)', async () => {
+      const signal = AbortSignal.timeout(1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const translated = translateStorageError(abortError(), signal);
+
+      expect(signal.aborted).toBe(true);
+      expect(translated).toBeInstanceOf(StorageTimeoutException);
+      expect(translated).toMatchObject({
+        errorCode: 'STORAGE_TIMEOUT',
+        httpStatus: 503,
+      });
+    });
+
+    it('should keep a plain abort (AbortController.abort) unchanged', () => {
+      const controller = new AbortController();
+      controller.abort();
+      const original = abortError();
+
+      expect(translateStorageError(original, controller.signal)).toBe(original);
+    });
+
+    it('should still translate storage errors when the signal did not fire', () => {
+      const translated = translateStorageError(
+        new NoSuchUpload({
+          message: 'gone',
+          $metadata: { httpStatusCode: 404 },
+        }),
+        new AbortController().signal,
+      );
+
+      expect(translated).toBeInstanceOf(UploadNotFoundException);
+    });
   });
 });

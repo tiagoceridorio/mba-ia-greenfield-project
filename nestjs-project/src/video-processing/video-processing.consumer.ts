@@ -58,8 +58,10 @@ export class VideoProcessingConsumer extends WorkerHost {
    * cancels ffmpeg and every storage call, and the run races the deadline
    * itself: the job rejects with `UnrecoverableError(PROCESSING_TIMEOUT)` even
    * if a call ignores the signal (a hung DB query, for instance). A late run
-   * left behind cannot set `pronto`: the service checks the signal before it,
-   * and `onFailed` takes the ownership away by marking `erro`.
+   * left behind cannot set `pronto`: the service checks the signal before it
+   * and the `pronto` UPDATE carries the deadline on the database clock, while
+   * `onFailed` takes the ownership away by marking `erro`. A claim that only
+   * answers after the deadline marks `erro` itself (`failLateClaim`).
    */
   async process(job: Job<ProcessVideoJobData>): Promise<void> {
     const controller = new AbortController();
@@ -202,9 +204,10 @@ export class VideoProcessingConsumer extends WorkerHost {
       this.logger.log(`video ${videoId}: not in processando; nothing to do`);
       return;
     }
-    // The deadline already rejected the job: no run, no token to leave behind.
-    // The video stays in `processando` and the sweeper re-enqueues it.
-    if (signal.aborted) return;
+    if (signal.aborted) {
+      await this.failLateClaim(videoId, claim.token);
+      return;
+    }
     this.claimedTokens.set(videoId, claim.token);
     const owned = await this.processing.process(claim, signal);
     if (this.claimedTokens.get(videoId) === claim.token) {
@@ -213,6 +216,33 @@ export class VideoProcessingConsumer extends WorkerHost {
     if (!owned) {
       this.logger.warn(
         `video ${videoId}: another run took over; this one finished without changing the status`,
+      );
+    }
+  }
+
+  /**
+   * The claim answered after the deadline: the job already failed and
+   * `onFailed` ran without a token, so nobody else would release this one.
+   * Marks `erro`/`PROCESSING_TIMEOUT` with it, through the same conditional
+   * path as `onFailed` (a newer claimer keeps the video). Runs detached from
+   * the job, so failures are logged, not thrown; the sweeper is the fallback.
+   */
+  private async failLateClaim(videoId: string, token: string): Promise<void> {
+    const reason = VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT;
+    try {
+      if (await this.processing.markFailed(videoId, token, reason)) {
+        this.logger.warn(
+          `video ${videoId}: claimed after the deadline; marked as erro (${reason})`,
+        );
+      } else {
+        this.logger.warn(
+          `video ${videoId}: claimed after the deadline; not marked as erro (${reason}), the run lost ownership`,
+        );
+      }
+    } catch (markError) {
+      this.logger.error(
+        `could not mark video ${videoId} as failed (${reason}) after a late claim`,
+        markError instanceof Error ? markError.stack : String(markError),
       );
     }
   }

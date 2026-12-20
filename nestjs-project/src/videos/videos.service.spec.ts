@@ -6,16 +6,23 @@ import { ChannelsService } from '../channels/channels.service';
 import type { Channel } from '../channels/entities/channel.entity';
 import storageConfig from '../config/storage.config';
 import videoConfig from '../config/video.config';
-import { UploadNotFoundException } from '../storage/storage.exceptions';
+import {
+  StorageTimeoutException,
+  UploadNotFoundException,
+} from '../storage/storage.exceptions';
 import { StorageService, type StoredPart } from '../storage/storage.service';
 import { Video, VideoStatus } from './entities/video.entity';
 import { VideoProcessingQueue } from './queue/video-processing.queue';
-import { SLUG_MAX_ATTEMPTS } from './videos.constants';
+import {
+  SLUG_MAX_ATTEMPTS,
+  STORAGE_REQUEST_TIMEOUT_MS,
+} from './videos.constants';
 import {
   ChannelNotFoundException,
   InvalidPartNumberException,
   InvalidVideoStateException,
   UploadIncompleteException,
+  UploadInProgressException,
   UploadSizeMismatchException,
   VideoNotFoundException,
 } from './videos.exceptions';
@@ -37,6 +44,11 @@ function makeUniqueError(column: string): QueryFailedError {
     detail: `Key (${column})=(abc) already exists.`,
   });
   return new QueryFailedError('INSERT', [], driverError);
+}
+
+function makeDriverError(code: string): QueryFailedError {
+  const driverError = Object.assign(new Error(`pg error ${code}`), { code });
+  return new QueryFailedError('SELECT', [], driverError);
 }
 
 function makeVideo(overrides: Partial<Video> = {}): Video {
@@ -64,6 +76,7 @@ function makeMocks() {
   };
   /** Transactional EntityManager used by `completeUpload` and `abortUpload`. */
   const manager = {
+    query: jest.fn<Promise<unknown>, [string]>().mockResolvedValue([]),
     findOne: jest.fn<
       Promise<Video | null>,
       [unknown, { where: Partial<Video>; lock: { mode: string } }]
@@ -92,17 +105,20 @@ function makeMocks() {
     assertMultipartUploadExists: jest
       .fn<Promise<void>, [string, string]>()
       .mockResolvedValue(undefined),
-    listParts: jest.fn<Promise<StoredPart[]>, [string, string]>(),
+    listParts: jest.fn<Promise<StoredPart[]>, [string, string, AbortSignal?]>(),
     completeMultipartUpload: jest.fn<
       Promise<void>,
-      [string, string, unknown]
+      [string, string, unknown, AbortSignal?]
     >(),
     headObject: jest.fn<
       Promise<{ contentLength: number; contentType: string | undefined }>,
-      [string]
+      [string, AbortSignal?]
     >(),
-    deleteObject: jest.fn<Promise<void>, [string]>(),
-    abortMultipartUpload: jest.fn<Promise<void>, [string, string]>(),
+    deleteObject: jest.fn<Promise<void>, [string, AbortSignal?]>(),
+    abortMultipartUpload: jest.fn<
+      Promise<void>,
+      [string, string, AbortSignal?]
+    >(),
   };
   const queue = {
     enqueue: jest.fn<Promise<void>, [string]>().mockResolvedValue(undefined),
@@ -341,6 +357,7 @@ describe('VideosService', () => {
           { partNumber: 1, etag: '"e1"' },
           { partNumber: 2, etag: '"e2"' },
         ],
+        expect.any(AbortSignal),
       );
       expect(manager.update).toHaveBeenCalledWith(
         Video,
@@ -423,6 +440,7 @@ describe('VideosService', () => {
       ).rejects.toBeInstanceOf(UploadSizeMismatchException);
       expect(storageService.deleteObject).toHaveBeenCalledWith(
         'videos/video-1/original',
+        expect.any(AbortSignal),
       );
       expect(manager.update).toHaveBeenCalledWith(Video, 'video-1', {
         status: VideoStatus.ERRO,
@@ -458,6 +476,78 @@ describe('VideosService', () => {
       expect(dataSource.transaction).not.toHaveBeenCalled();
     });
 
+    it('should bound the lock wait with SET LOCAL lock_timeout before the SELECT FOR UPDATE', async () => {
+      const mocks = await setup();
+      const { service, manager } = mocks;
+      readyToComplete(mocks);
+
+      await service.completeUpload(USER_ID, 'video-1');
+
+      expect(manager.query).toHaveBeenCalledWith(
+        "SET LOCAL lock_timeout = '10s'",
+      );
+      expect(manager.query.mock.invocationCallOrder[0]).toBeLessThan(
+        manager.findOne.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('should map lock_not_available (55P03) to UPLOAD_IN_PROGRESS without touching the storage', async () => {
+      const { service, manager, storageService } = await setup();
+      manager.findOne.mockRejectedValue(makeDriverError('55P03'));
+
+      const result = service.completeUpload(USER_ID, 'video-1');
+
+      await expect(result).rejects.toBeInstanceOf(UploadInProgressException);
+      await expect(result).rejects.toMatchObject({
+        errorCode: 'UPLOAD_IN_PROGRESS',
+        httpStatus: 409,
+      });
+      expect(storageService.listParts).not.toHaveBeenCalled();
+    });
+
+    it('should propagate other database errors of the lock as they are', async () => {
+      const { service, manager } = await setup();
+      const deadlock = makeDriverError('40P01');
+      manager.findOne.mockRejectedValue(deadlock);
+
+      await expect(service.completeUpload(USER_ID, 'video-1')).rejects.toBe(
+        deadlock,
+      );
+    });
+
+    it('should give every storage call under the lock its own deadline', async () => {
+      const mocks = await setup();
+      const { service, storageService } = mocks;
+      readyToComplete(mocks);
+      const timeout = jest.spyOn(AbortSignal, 'timeout');
+
+      await service.completeUpload(USER_ID, 'video-1');
+
+      expect(timeout).toHaveBeenCalledTimes(3);
+      expect(timeout).toHaveBeenCalledWith(STORAGE_REQUEST_TIMEOUT_MS);
+      const [, , listSignal] = storageService.listParts.mock.calls[0];
+      const [, headSignal] = storageService.headObject.mock.calls[0];
+      expect(listSignal).toBeInstanceOf(AbortSignal);
+      expect(headSignal).toBeInstanceOf(AbortSignal);
+      expect(listSignal).not.toBe(headSignal);
+      timeout.mockRestore();
+    });
+
+    it('should propagate STORAGE_TIMEOUT without writing or enqueueing', async () => {
+      const mocks = await setup();
+      const { service, manager, storageService, queue } = mocks;
+      readyToComplete(mocks);
+      storageService.completeMultipartUpload.mockRejectedValue(
+        new StorageTimeoutException(),
+      );
+
+      await expect(
+        service.completeUpload(USER_ID, 'video-1'),
+      ).rejects.toBeInstanceOf(StorageTimeoutException);
+      expect(manager.update).not.toHaveBeenCalled();
+      expect(queue.enqueue).not.toHaveBeenCalled();
+    });
+
     it('should throw VIDEO_NOT_FOUND when the locked lookup finds no owned row', async () => {
       const { service, manager, storageService } = await setup();
       manager.findOne.mockResolvedValue(null);
@@ -483,8 +573,22 @@ describe('VideosService', () => {
       expect(storageService.abortMultipartUpload).toHaveBeenCalledWith(
         'videos/video-1/original',
         'upload-1',
+        expect.any(AbortSignal),
       );
       expect(manager.delete).toHaveBeenCalledWith(Video, 'video-1');
+    });
+
+    it('should keep the draft and propagate STORAGE_TIMEOUT when the abort runs past its deadline', async () => {
+      const { service, manager, storageService } = await setup();
+      manager.findOne.mockResolvedValue(makeVideo());
+      storageService.abortMultipartUpload.mockRejectedValue(
+        new StorageTimeoutException(),
+      );
+
+      await expect(
+        service.abortUpload(USER_ID, 'video-1'),
+      ).rejects.toBeInstanceOf(StorageTimeoutException);
+      expect(manager.delete).not.toHaveBeenCalled();
     });
 
     it('should throw INVALID_VIDEO_STATE for a video already processing', async () => {

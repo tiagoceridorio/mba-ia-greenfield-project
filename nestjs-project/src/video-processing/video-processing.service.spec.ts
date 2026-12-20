@@ -1,6 +1,9 @@
+import type { ConfigType } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { readFile } from 'fs/promises';
+import { FindOperator } from 'typeorm';
+import videoConfig from '../config/video.config';
 import { FfmpegService } from '../ffmpeg/ffmpeg.service';
 import { ProbeParseError, type ProbeResult } from '../ffmpeg/ffprobe-parser';
 import {
@@ -38,6 +41,14 @@ const OWNED_ROW = {
   status: VideoStatus.PROCESSANDO,
   processing_token: TOKEN,
 };
+/** `pronto` also requires the deadline, as a raw condition on the column. */
+const OWNED_ROW_WITHIN_DEADLINE = {
+  ...OWNED_ROW,
+  processing_started_at: expect.any(FindOperator) as unknown,
+};
+const VIDEO_CONFIG = {
+  processingTimeoutMs: 7_200_000,
+} as ConfigType<typeof videoConfig>;
 
 const H264_PROBE: ProbeResult = {
   duration_seconds: 12.5,
@@ -51,7 +62,7 @@ const H264_PROBE: ProbeResult = {
 
 describe('VideoProcessingService', () => {
   let service: VideoProcessingService;
-  const repository = { update: jest.fn() };
+  const repository = { update: jest.fn(), exists: jest.fn() };
   const storage = {
     headObject: jest.fn(),
     presignInternalGet: jest.fn(),
@@ -85,6 +96,7 @@ describe('VideoProcessingService', () => {
         { provide: StorageService, useValue: storage },
         { provide: FfmpegService, useValue: ffmpeg },
         { provide: ScratchDirectory, useValue: scratchDirectory },
+        { provide: videoConfig.KEY, useValue: VIDEO_CONFIG },
       ],
     }).compile();
     service = module.get(VideoProcessingService);
@@ -124,23 +136,26 @@ describe('VideoProcessingService', () => {
         'image/jpeg',
         signal,
       );
-      expect(repository.update).toHaveBeenCalledWith(OWNED_ROW, {
-        status: VideoStatus.PRONTO,
-        duration_seconds: 12.5,
-        width: 1920,
-        height: 1080,
-        video_codec: 'h264',
-        audio_codec: 'aac',
-        container_format: 'mov,mp4,m4a,3gp,3g2,mj2',
-        bitrate: 4000000,
-        size_bytes: 5_000_000,
-        thumbnail_key: `videos/${VIDEO_ID}/thumbnail.jpg`,
-        failure_reason: null,
-        processing_token: null,
-        playback_key: `videos/${VIDEO_ID}/playback.mp4`,
-        playback_compatible: true,
-        mime_type: 'video/mp4',
-      });
+      expect(repository.update).toHaveBeenCalledWith(
+        OWNED_ROW_WITHIN_DEADLINE,
+        {
+          status: VideoStatus.PRONTO,
+          duration_seconds: 12.5,
+          width: 1920,
+          height: 1080,
+          video_codec: 'h264',
+          audio_codec: 'aac',
+          container_format: 'mov,mp4,m4a,3gp,3g2,mj2',
+          bitrate: 4000000,
+          size_bytes: 5_000_000,
+          thumbnail_key: `videos/${VIDEO_ID}/thumbnail.jpg`,
+          failure_reason: null,
+          processing_token: null,
+          playback_key: `videos/${VIDEO_ID}/playback.mp4`,
+          playback_compatible: true,
+          mime_type: 'video/mp4',
+        },
+      );
       expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
     });
 
@@ -189,7 +204,7 @@ describe('VideoProcessingService', () => {
         signal,
       );
       expect(repository.update).toHaveBeenCalledWith(
-        OWNED_ROW,
+        OWNED_ROW_WITHIN_DEADLINE,
         expect.objectContaining({
           status: VideoStatus.PRONTO,
           playback_key: null,
@@ -219,9 +234,24 @@ describe('VideoProcessingService', () => {
   describe('ownership', () => {
     it('should return false, after cleaning the scratch, when the token no longer owns the video', async () => {
       repository.update.mockResolvedValue({ affected: 0 });
+      repository.exists.mockResolvedValue(false);
 
       await expect(service.process(CLAIM, signal)).resolves.toBe(false);
 
+      expect(repository.exists).toHaveBeenCalledWith({ where: OWNED_ROW });
+      expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
+    });
+  });
+
+  describe('deadline decided by the database', () => {
+    it('should reject with PROCESSING_TIMEOUT when the row is still owned but the UPDATE found it past the deadline', async () => {
+      repository.update.mockResolvedValue({ affected: 0 });
+      repository.exists.mockResolvedValue(true);
+
+      await expect(service.process(CLAIM, signal)).rejects.toMatchObject({
+        name: 'VideoProcessingFailure',
+        reason: 'PROCESSING_TIMEOUT',
+      });
       expect(scratchDirectory.remove).toHaveBeenCalledWith(SCRATCH);
     });
   });

@@ -18,6 +18,20 @@ export class InvalidVideoStateException extends DomainException {
   }
 }
 
+/**
+ * Another complete/cancel of the same upload holds the row lock past
+ * `VIDEO_ROW_LOCK_TIMEOUT`. Transient: the client may retry.
+ */
+export class UploadInProgressException extends DomainException {
+  constructor() {
+    super(
+      'UPLOAD_IN_PROGRESS',
+      409,
+      'Another operation on this upload is in progress; try again later',
+    );
+  }
+}
+
 export class InvalidPartNumberException extends DomainException {
   constructor(partCount: number) {
     super(

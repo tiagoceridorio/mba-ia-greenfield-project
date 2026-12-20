@@ -1,9 +1,11 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
 import { readFile } from 'fs/promises';
 import { join } from 'path';
-import type { Repository } from 'typeorm';
+import { type FindOptionsWhere, Raw, type Repository } from 'typeorm';
+import videoConfig from '../config/video.config';
 import { FfmpegService } from '../ffmpeg/ffmpeg.service';
 import { ProbeParseError, type ProbeResult } from '../ffmpeg/ffprobe-parser';
 import { ProcessFailedError } from '../ffmpeg/process-runner';
@@ -75,6 +77,8 @@ export class VideoProcessingService {
     private readonly storage: StorageService,
     private readonly ffmpeg: FfmpegService,
     private readonly scratchDirectory: ScratchDirectory,
+    @Inject(videoConfig.KEY)
+    private readonly config: ConfigType<typeof videoConfig>,
   ) {}
 
   /**
@@ -107,8 +111,11 @@ export class VideoProcessingService {
    * error is transient. Writing `erro` is the consumer's job (`markFailed`).
    *
    * `signal` reaches every storage call and ffmpeg run. It is checked again
-   * right before `pronto`, so a step that finishes after the deadline never
-   * turns the video `pronto`.
+   * right before `pronto`, and the `pronto` UPDATE itself only applies while
+   * `processing_started_at + VIDEO_PROCESSING_TIMEOUT_MS` is still ahead of
+   * the database clock: a run that reaches it past the deadline (even if the
+   * deadline passes during the UPDATE) gets `PROCESSING_TIMEOUT`, never
+   * `pronto`.
    */
   async process(claim: ProcessingClaim, signal: AbortSignal): Promise<boolean> {
     const { videoId, token, originalKey } = claim;
@@ -142,16 +149,20 @@ export class VideoProcessingService {
       );
 
       if (signal.aborted) {
-        throw new VideoProcessingFailure(
-          VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
-        );
+        throw this.timeoutFailure();
       }
 
+      // The deadline may still pass while this UPDATE runs, so the database
+      // decides: `processing_started_at` comes from its clock (`claim`), and
+      // `clock_timestamp()` is the time the row is actually written.
       const result = await this.videoRepository.update(
         {
-          id: videoId,
-          status: VideoStatus.PROCESSANDO,
-          processing_token: token,
+          ...this.ownedBy(claim),
+          processing_started_at: Raw(
+            (column) =>
+              `${column} + make_interval(secs => :timeoutSeconds) > clock_timestamp()`,
+            { timeoutSeconds: this.config.processingTimeoutMs / 1000 },
+          ),
         },
         {
           status: VideoStatus.PRONTO,
@@ -169,13 +180,18 @@ export class VideoProcessingService {
           ...playback,
         },
       );
-      if (!result.affected) {
-        this.logger.warn(
-          `video ${videoId}: run ${token} lost ownership; pronto not written`,
-        );
-        return false;
+      if (result.affected) {
+        return true;
       }
-      return true;
+      // Still the owner: only the deadline condition failed. The consumer
+      // turns this into `erro`/PROCESSING_TIMEOUT with this token.
+      if (await this.videoRepository.exists({ where: this.ownedBy(claim) })) {
+        throw this.timeoutFailure();
+      }
+      this.logger.warn(
+        `video ${videoId}: run ${token} lost ownership; pronto not written`,
+      );
+      return false;
     } finally {
       await this.scratchDirectory.remove(scratch);
     }
@@ -193,11 +209,7 @@ export class VideoProcessingService {
     reason: VideoProcessingFailureReason,
   ): Promise<boolean> {
     const result = await this.videoRepository.update(
-      {
-        id: videoId,
-        status: VideoStatus.PROCESSANDO,
-        processing_token: token,
-      },
+      this.ownedBy({ videoId, token }),
       {
         status: VideoStatus.ERRO,
         failure_reason: reason,
@@ -205,6 +217,24 @@ export class VideoProcessingService {
       },
     );
     return (result.affected ?? 0) > 0;
+  }
+
+  /** The row while `token` still owns it in `processando`. */
+  private ownedBy({
+    videoId,
+    token,
+  }: Pick<ProcessingClaim, 'videoId' | 'token'>): FindOptionsWhere<Video> {
+    return {
+      id: videoId,
+      status: VideoStatus.PROCESSANDO,
+      processing_token: token,
+    };
+  }
+
+  private timeoutFailure(): VideoProcessingFailure {
+    return new VideoProcessingFailure(
+      VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+    );
   }
 
   /** The file is unreadable as a video: no retry can fix it (TD-07). */

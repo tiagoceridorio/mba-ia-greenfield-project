@@ -113,11 +113,18 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return result.UploadId;
   }
 
-  async listParts(key: string, uploadId: string): Promise<StoredPart[]> {
+  /** `signal` aborts the requests (see `translateStorageError`). */
+  async listParts(
+    key: string,
+    uploadId: string,
+    signal?: AbortSignal,
+  ): Promise<StoredPart[]> {
     const parts: StoredPart[] = [];
     let partNumberMarker: string | undefined;
     do {
-      const page = await this.sendListParts(key, uploadId, partNumberMarker);
+      const page = await this.sendListParts(key, uploadId, partNumberMarker, {
+        signal,
+      });
       for (const part of page.Parts ?? []) {
         parts.push({
           partNumber: part.PartNumber ?? 0,
@@ -141,13 +148,14 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     key: string,
     uploadId: string,
   ): Promise<void> {
-    await this.sendListParts(key, uploadId, undefined, 1);
+    await this.sendListParts(key, uploadId, undefined, { maxParts: 1 });
   }
 
   async completeMultipartUpload(
     key: string,
     uploadId: string,
     parts: CompletedPart[],
+    signal?: AbortSignal,
   ): Promise<void> {
     try {
       await this.internalClient.send(
@@ -164,13 +172,18 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
               })),
           },
         }),
+        { abortSignal: signal },
       );
     } catch (error) {
-      throw translateStorageError(error);
+      throw translateStorageError(error, signal);
     }
   }
 
-  async abortMultipartUpload(key: string, uploadId: string): Promise<void> {
+  async abortMultipartUpload(
+    key: string,
+    uploadId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
     try {
       await this.internalClient.send(
         new AbortMultipartUploadCommand({
@@ -178,9 +191,10 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
           Key: key,
           UploadId: uploadId,
         }),
+        { abortSignal: signal },
       );
     } catch (error) {
-      throw translateStorageError(error);
+      throw translateStorageError(error, signal);
     }
   }
 
@@ -224,7 +238,10 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return uploads;
   }
 
-  /** `signal` aborts the request: the promise rejects with `AbortError`. */
+  /**
+   * `signal` aborts the request: the promise rejects with `AbortError`, or
+   * with `StorageTimeoutException` when the signal was a timeout.
+   */
   async headObject(key: string, signal?: AbortSignal): Promise<ObjectMetadata> {
     try {
       const result = await this.internalClient.send(
@@ -236,14 +253,20 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
         contentType: result.ContentType,
       };
     } catch (error) {
-      throw translateStorageError(error);
+      throw translateStorageError(error, signal);
     }
   }
 
-  async deleteObject(key: string): Promise<void> {
-    await this.internalClient.send(
-      new DeleteObjectCommand({ Bucket: this.config.bucket, Key: key }),
-    );
+  /** A timeout of `signal` rejects with `StorageTimeoutException`. */
+  async deleteObject(key: string, signal?: AbortSignal): Promise<void> {
+    try {
+      await this.internalClient.send(
+        new DeleteObjectCommand({ Bucket: this.config.bucket, Key: key }),
+        { abortSignal: signal },
+      );
+    } catch (error) {
+      throw translateStorageError(error, signal);
+    }
   }
 
   /** `signal` aborts the request: the promise rejects with `AbortError`. */
@@ -350,7 +373,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     key: string,
     uploadId: string,
     partNumberMarker: string | undefined,
-    maxParts?: number,
+    { maxParts, signal }: { maxParts?: number; signal?: AbortSignal } = {},
   ): Promise<ListPartsCommandOutput> {
     try {
       return await this.internalClient.send(
@@ -361,9 +384,10 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
           PartNumberMarker: partNumberMarker,
           MaxParts: maxParts,
         }),
+        { abortSignal: signal },
       );
     } catch (error) {
-      throw translateStorageError(error);
+      throw translateStorageError(error, signal);
     }
   }
 

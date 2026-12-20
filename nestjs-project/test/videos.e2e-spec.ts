@@ -17,6 +17,7 @@ import { DomainExceptionFilter } from '../src/common/filters/domain-exception.fi
 import { ValidationExceptionFilter } from '../src/common/filters/validation-exception.filter';
 import storageConfig from '../src/config/storage.config';
 import videoConfig from '../src/config/video.config';
+import { StorageTimeoutException } from '../src/storage/storage.exceptions';
 import { StorageService } from '../src/storage/storage.service';
 import { buildSwaggerDocument } from '../src/swagger/swagger-document';
 import { cleanAllTables } from '../src/test/create-test-data-source';
@@ -49,8 +50,12 @@ type OpenApiPaths = Record<string, Record<string, OpenApiOperation>>;
 const DOCUMENTED_ERRORS: [string, string, string[]][] = [
   ['/videos', 'post', ['400', '401', '404']],
   ['/videos/{id}/part-urls', 'post', ['400', '401', '404', '409']],
-  ['/videos/{id}/upload/complete', 'post', ['400', '401', '404', '409', '422']],
-  ['/videos/{id}/upload', 'delete', ['400', '401', '404', '409']],
+  [
+    '/videos/{id}/upload/complete',
+    'post',
+    ['400', '401', '404', '409', '422', '503'],
+  ],
+  ['/videos/{id}/upload', 'delete', ['400', '401', '404', '409', '503']],
   ['/videos/{slug}', 'get', ['400', '401', '404']],
 ];
 const ERROR_ENVELOPE_REF = { $ref: '#/components/schemas/ApiErrorEnvelope' };
@@ -371,6 +376,58 @@ describe('Videos upload & read (e2e)', () => {
       .expect(204);
     await getVideo(ownerToken, draft.slug).expect(404);
   });
+
+  it('complete-and-cancel-answer-503-storage-timeout-when-the-storage-misses-its-deadline', async () => {
+    const draft = await createVideo(ownerToken, SMALL_VIDEO_BYTES);
+    // The deadline itself is proven in videos.service.integration-spec (silent
+    // storage); here only the HTTP contract of its outcome.
+    jest
+      .spyOn(storage, 'listParts')
+      .mockRejectedValueOnce(new StorageTimeoutException());
+    jest
+      .spyOn(storage, 'abortMultipartUpload')
+      .mockRejectedValueOnce(new StorageTimeoutException());
+
+    const complete = await completeUpload(ownerToken, draft.id).expect(503);
+    const cancel = await request(app.getHttpServer())
+      .delete(`/videos/${draft.id}/upload`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .expect(503);
+
+    for (const res of [complete, cancel]) {
+      expect(res.body).toEqual({
+        statusCode: 503,
+        error: 'STORAGE_TIMEOUT',
+        message: expect.any(String) as string,
+      });
+    }
+    const stillDraft = await getVideo(ownerToken, draft.slug).expect(200);
+    expect((stillDraft.body as VideoResponse).status).toBe('rascunho');
+  });
+
+  it('complete-answers-409-upload-in-progress-when-the-row-lock-is-held-past-lock-timeout', async () => {
+    const draft = await createVideo(ownerToken, SMALL_VIDEO_BYTES);
+    const holder = dataSource.createQueryRunner();
+    await holder.connect();
+    await holder.startTransaction();
+    try {
+      // Another operation holds the video row, as a hung complete would.
+      await holder.query('SELECT id FROM videos WHERE id = $1 FOR UPDATE', [
+        draft.id,
+      ]);
+
+      const started = Date.now();
+      const res = await completeUpload(ownerToken, draft.id).expect(409);
+
+      expect((res.body as ErrorResponse).error).toBe('UPLOAD_IN_PROGRESS');
+      expect(Date.now() - started).toBeGreaterThanOrEqual(9_000);
+    } finally {
+      await holder.rollbackTransaction();
+      await holder.release();
+    }
+    const stillDraft = await getVideo(ownerToken, draft.slug).expect(200);
+    expect((stillDraft.body as VideoResponse).status).toBe('rascunho');
+  }, 30_000);
 
   // 4. DELETE /videos/:id/upload
 

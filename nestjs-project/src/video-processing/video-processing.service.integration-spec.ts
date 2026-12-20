@@ -129,6 +129,9 @@ async function generateVp9Fixture(outputPath: string): Promise<void> {
   ]);
 }
 
+/** `VIDEO_PROCESSING_TIMEOUT_MS` of this suite (the development default, 2 h). */
+const PROCESSING_TIMEOUT_MS = 7_200_000;
+
 async function pathExists(path: string): Promise<boolean> {
   try {
     await access(path);
@@ -251,6 +254,7 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
       .useValue({
         scratchDir: scratchRoot,
         sweepIntervalMs: 900000,
+        processingTimeoutMs: PROCESSING_TIMEOUT_MS,
       } as ConfigType<typeof videoConfig>)
       .compile();
     await module.init();
@@ -547,6 +551,44 @@ describe('VideoProcessingService (integration — Postgres, MinIO, ffmpeg)', () 
   });
 
   describe('deadline', () => {
+    it('should not mark pronto when processing_started_at is past the deadline on the database clock', async () => {
+      const video = await createVideo(
+        VideoStatus.PROCESSANDO,
+        h264Fixture,
+        'video/mp4',
+      );
+      const claim = await service.claim(video.id);
+      // The claim stamped the database clock; move it one timeout back, as if
+      // the deadline passed right before (or during) the final UPDATE. The
+      // signal never fires, so only the database can refuse `pronto`.
+      await dataSource.query(
+        `UPDATE videos SET processing_started_at = processing_started_at - make_interval(secs => $1) WHERE id = $2`,
+        [PROCESSING_TIMEOUT_MS / 1000, video.id],
+      );
+
+      await expect(
+        service.process(claim!, new AbortController().signal),
+      ).rejects.toMatchObject({
+        name: 'VideoProcessingFailure',
+        reason: VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+      });
+
+      const row = await ownershipOf(video.id);
+      expect(row.status).toBe(VideoStatus.PROCESSANDO);
+      expect(row.processing_token).toBe(claim!.token);
+      // The consumer then writes `erro` with the same token.
+      await expect(
+        service.markFailed(
+          video.id,
+          claim!.token,
+          VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+        ),
+      ).resolves.toBe(true);
+      const failed = await videoRepository.findOneByOrFail({ id: video.id });
+      expect(failed.status).toBe(VideoStatus.ERRO);
+      expect(failed.thumbnail_key).toBeNull();
+    });
+
     it('should cancel the thumbnail upload and leave the status alone when the deadline passes mid-run', async () => {
       const video = await createVideo(
         VideoStatus.PROCESSANDO,

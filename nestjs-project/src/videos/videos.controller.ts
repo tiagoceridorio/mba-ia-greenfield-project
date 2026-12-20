@@ -50,6 +50,10 @@ const INVALID_VIDEO_STATE_DESCRIPTION =
   'INVALID_VIDEO_STATE — video is not in `rascunho` or has no open upload';
 const UPLOAD_NOT_FOUND_DESCRIPTION =
   'UPLOAD_NOT_FOUND — the multipart upload no longer exists in the storage (aborted or expired); start a new upload';
+const UPLOAD_IN_PROGRESS_DESCRIPTION =
+  'UPLOAD_IN_PROGRESS — another complete or cancel of this upload has held it for more than 10 s; retry later';
+const STORAGE_TIMEOUT_DESCRIPTION =
+  'STORAGE_TIMEOUT — the storage did not answer within 30 s; nothing was changed, retry later';
 const SLUG_VALIDATION_DESCRIPTION =
   'VALIDATION_ERROR — slug out of the expected format';
 const VIDEO_NOT_READY_DESCRIPTION =
@@ -146,12 +150,13 @@ export class VideosController {
   @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)
   @ApiErrorResponse(
     409,
-    `INVALID_VIDEO_STATE — video is not waiting for an upload (including a concurrent complete or cancel that won); UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one; ${UPLOAD_NOT_FOUND_DESCRIPTION}`,
+    `INVALID_VIDEO_STATE — video is not waiting for an upload (including a concurrent complete or cancel that won); UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one; ${UPLOAD_NOT_FOUND_DESCRIPTION}; ${UPLOAD_IN_PROGRESS_DESCRIPTION}`,
   )
   @ApiErrorResponse(
     422,
     'UPLOAD_SIZE_MISMATCH — stored size differs from the declared size; the video goes to `erro`',
   )
+  @ApiErrorResponse(503, STORAGE_TIMEOUT_DESCRIPTION)
   async completeUpload(
     @CurrentUser() user: JwtPayload,
     @Param('id', ParseUUIDPipe) id: string,
@@ -174,7 +179,11 @@ export class VideosController {
   @ApiErrorResponse(400, 'VALIDATION_ERROR — invalid id')
   @ApiErrorResponse(401, UNAUTHORIZED_DESCRIPTION)
   @ApiErrorResponse(404, VIDEO_NOT_FOUND_DESCRIPTION)
-  @ApiErrorResponse(409, INVALID_VIDEO_STATE_DESCRIPTION)
+  @ApiErrorResponse(
+    409,
+    `${INVALID_VIDEO_STATE_DESCRIPTION}; ${UPLOAD_IN_PROGRESS_DESCRIPTION}`,
+  )
+  @ApiErrorResponse(503, STORAGE_TIMEOUT_DESCRIPTION)
   async abortUpload(
     @CurrentUser() user: JwtPayload,
     @Param('id', ParseUUIDPipe) id: string,

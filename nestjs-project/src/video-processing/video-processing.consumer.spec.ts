@@ -187,6 +187,67 @@ describe('VideoProcessingConsumer', () => {
       expect(processMock).not.toHaveBeenCalled();
     });
 
+    it('should mark PROCESSING_TIMEOUT with the token of a claim that answers after the deadline, without processing', async () => {
+      jest.useFakeTimers();
+      const job = buildJob(0);
+      const claim = claimOf(job);
+      // The claim UPDATE succeeds in the database, but answers 2 s late.
+      claimMock.mockReturnValue(
+        new Promise((resolve) =>
+          setTimeout(() => resolve(claim), TIMEOUT_MS + 2000),
+        ),
+      );
+
+      const result = consumer.process(job);
+      const failed = result.then(
+        () => {
+          throw new Error('expected the job to fail');
+        },
+        (rejection: Error) => rejection,
+      );
+      await jest.advanceTimersByTimeAsync(TIMEOUT_MS);
+      // The job failed at the deadline, before the claim: no token yet.
+      await consumer.onFailed(job, await failed);
+      expect(markFailedMock).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(2000);
+
+      expect(markFailedMock).toHaveBeenCalledTimes(1);
+      expect(markFailedMock).toHaveBeenCalledWith(
+        job.data.videoId,
+        claim.token,
+        VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+      );
+      expect(processMock).not.toHaveBeenCalled();
+    });
+
+    it('should log, not throw, when marking a late claim fails', async () => {
+      jest.useFakeTimers();
+      const errorLog = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      const job = buildJob(0);
+      claimMock.mockReturnValue(
+        new Promise((resolve) =>
+          setTimeout(() => resolve(claimOf(job)), TIMEOUT_MS + 1),
+        ),
+      );
+      markFailedMock.mockRejectedValue(new Error('db down'));
+
+      const result = consumer.process(job);
+      const settled = expect(result).rejects.toThrow(
+        VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+      );
+      await jest.advanceTimersByTimeAsync(TIMEOUT_MS + 1);
+
+      await settled;
+      expect(markFailedMock).toHaveBeenCalledTimes(1);
+      expect(errorLog).toHaveBeenCalledWith(
+        `could not mark video ${job.data.videoId} as failed (PROCESSING_TIMEOUT) after a late claim`,
+        expect.any(String),
+      );
+    });
+
     it('should turn the service PROCESSING_TIMEOUT (answer after the deadline) into the timeout UnrecoverableError', async () => {
       jest.useFakeTimers();
       const job = buildJob(0);

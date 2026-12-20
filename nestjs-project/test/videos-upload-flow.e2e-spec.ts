@@ -2,13 +2,11 @@ import { getQueueToken } from '@nestjs/bullmq';
 import type { ConfigType } from '@nestjs/config';
 import type { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
-import { parse } from 'dotenv';
-import { readFileSync } from 'fs';
-import { join } from 'path';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 import storageConfig from '../src/config/storage.config';
 import { StorageService } from '../src/storage/storage.service';
+import { WORKER_ENVIRONMENT_KEYS } from '../src/test/test-environment';
 import { VideoStatus } from '../src/videos/entities/video.entity';
 import { VIDEO_PROCESSING_QUEUE } from '../src/videos/queue/video-queue.constants';
 import {
@@ -33,26 +31,27 @@ import type {
  * Full flow against the Compose infrastructure: the jobs are processed by the
  * running `video-worker` container (phase-03-videos/TD-15 C). It is the only
  * suite on the development resources — database, bucket and queue prefix that
- * the container reads from `.env` — instead of the test ones set by
+ * the container reads — instead of the test ones set by
  * `src/test/setup-test-env.ts`. Those resources hold development data, so the
  * suite never wipes tables or queues: it creates its own user and, in
  * `afterAll`, removes only its own videos, objects, multiparts, jobs, channel,
  * user and tokens.
  */
-const WORKER_RESOURCE_KEYS = ['DB_NAME', 'STORAGE_BUCKET', 'QUEUE_PREFIX'];
 
 /**
- * Points the API at the resources the `video-worker` container uses: the
- * values of `.env`, or the config defaults when a key is absent there.
+ * Points the API at the resources the `video-worker` container uses, kept by
+ * `setup-test-env.ts` in `WORKER_*` before it moved the suites to the test
+ * ones (environment values, or the application defaults).
  */
 function useWorkerResources(): void {
-  const workerEnv = parse(readFileSync(join(__dirname, '..', '.env')));
-  for (const key of WORKER_RESOURCE_KEYS) {
-    if (workerEnv[key] === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = workerEnv[key];
+  for (const [target, source] of Object.entries(WORKER_ENVIRONMENT_KEYS)) {
+    const value = process.env[source];
+    if (!value) {
+      throw new Error(
+        `${source} is not set — src/test/setup-test-env.ts must run in setupFiles`,
+      );
     }
+    process.env[target] = value;
   }
 }
 

@@ -38,6 +38,22 @@ export const VIDEO_SLUG_PATTERN = /^[A-Za-z0-9_-]{11}$/;
 /** Attempts to insert a draft before giving up on slug collisions. */
 export const SLUG_MAX_ATTEMPTS = 5;
 
+/**
+ * Deadline of each storage request made while the video row is locked
+ * (`completeUpload`, `abortUpload`). A hung storage would otherwise keep the
+ * pool connection and the row lock forever; past it the request is aborted,
+ * the transaction rolls back and the client gets `503 STORAGE_TIMEOUT`.
+ */
+export const STORAGE_REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * `lock_timeout` of the transactions that lock the video row. A second
+ * complete/cancel waits at most this long for the first one, then answers
+ * `409 UPLOAD_IN_PROGRESS`. It is a PostgreSQL interval literal: `SET` takes
+ * no bind parameters.
+ */
+export const VIDEO_ROW_LOCK_TIMEOUT = '10s';
+
 export const VIDEO_FAILURE_REASONS = {
   SIZE_MISMATCH: 'SIZE_MISMATCH',
 } as const;

@@ -656,7 +656,7 @@
             }
           },
           "409": {
-            "description": "INVALID_VIDEO_STATE — video is not waiting for an upload (including a concurrent complete or cancel that won); UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one; UPLOAD_NOT_FOUND — the multipart upload no longer exists in the storage (aborted or expired); start a new upload",
+            "description": "INVALID_VIDEO_STATE — video is not waiting for an upload (including a concurrent complete or cancel that won); UPLOAD_INCOMPLETE — missing parts or a part with a size different from the signed one; UPLOAD_NOT_FOUND — the multipart upload no longer exists in the storage (aborted or expired); start a new upload; UPLOAD_IN_PROGRESS — another complete or cancel of this upload has held it for more than 10 s; retry later",
             "content": {
               "application/json": {
                 "schema": {
@@ -677,6 +677,16 @@
           },
           "429": {
             "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
+          },
+          "503": {
+            "description": "STORAGE_TIMEOUT — the storage did not answer within 30 s; nothing was changed, retry later",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -739,7 +749,7 @@
             }
           },
           "409": {
-            "description": "INVALID_VIDEO_STATE — video is not in `rascunho` or has no open upload",
+            "description": "INVALID_VIDEO_STATE — video is not in `rascunho` or has no open upload; UPLOAD_IN_PROGRESS — another complete or cancel of this upload has held it for more than 10 s; retry later",
             "content": {
               "application/json": {
                 "schema": {
@@ -750,6 +760,16 @@
           },
           "429": {
             "description": "Too Many Requests — more than 600 requests to the same route within 60 s from the same client"
+          },
+          "503": {
+            "description": "STORAGE_TIMEOUT — the storage did not answer within 30 s; nothing was changed, retry later",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
           }
         },
         "security": [

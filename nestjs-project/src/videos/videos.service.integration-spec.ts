@@ -4,7 +4,8 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import type { Queue } from 'bullmq';
 import { randomBytes, randomUUID } from 'crypto';
-import { DataSource, type Repository } from 'typeorm';
+import { type AddressInfo, createServer, type Server, type Socket } from 'net';
+import { DataSource, QueryFailedError, type Repository } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
 import { VerificationToken } from '../auth/entities/verification-token.entity';
 import { Channel } from '../channels/entities/channel.entity';
@@ -23,13 +24,17 @@ import {
   VIDEO_MAINTENANCE_QUEUE,
   VIDEO_PROCESSING_QUEUE,
 } from './queue/video-queue.constants';
-import { UploadNotFoundException } from '../storage/storage.exceptions';
+import {
+  StorageTimeoutException,
+  UploadNotFoundException,
+} from '../storage/storage.exceptions';
 import {
   InvalidPartNumberException,
   InvalidVideoStateException,
   UploadIncompleteException,
   VideoNotFoundException,
 } from './videos.exceptions';
+import * as videosConstants from './videos.constants';
 import { VIDEO_MAX_SIZE_BYTES } from './videos.constants';
 import { VideosModule } from './videos.module';
 import { VideosService } from './videos.service';
@@ -38,6 +43,8 @@ const ALL_ENTITIES = [User, Channel, RefreshToken, VerificationToken, Video];
 const MINIO_ENDPOINT = 'http://minio:9000';
 /** Below one part (64 MiB), so a single PUT completes the upload. */
 const SMALL_VIDEO_BYTES = 1024 * 1024 + 123;
+/** Stands in for `STORAGE_REQUEST_TIMEOUT_MS` (30 s) against the silent storage. */
+const SILENT_STORAGE_TIMEOUT_MS = 1000;
 
 const TEST_STORAGE_CONFIG: ConfigType<typeof storageConfig> = {
   internalEndpoint: MINIO_ENDPOINT,
@@ -345,6 +352,136 @@ describe('VideosService (integration — Postgres, MinIO, Valkey)', () => {
       ).resolves.toBeUndefined();
 
       expect(await videoRepository.findOneBy({ id: draft.id })).toBeNull();
+    });
+  });
+
+  describe('storage that never answers (deadline under the row lock)', () => {
+    /** Accepts connections and never writes a byte back. */
+    let silentServer: Server;
+    const silentSockets = new Set<Socket>();
+    let silentModule: TestingModule;
+    let silentService: VideosService;
+    let shortTimeout: jest.ReplaceProperty<number>;
+
+    /** A draft whose multipart lives on the silent storage. */
+    async function draftOnSilentStorage() {
+      const owner = await createOwner();
+      const id = randomUUID();
+      await videoRepository.insert({
+        id,
+        channel_id: (
+          await dataSource
+            .getRepository(Channel)
+            .findOneByOrFail({ user_id: owner.id })
+        ).id,
+        slug: randomBytes(8).toString('base64url').slice(0, 11),
+        status: VideoStatus.RASCUNHO,
+        original_filename: 'clip.mp4',
+        declared_size_bytes: SMALL_VIDEO_BYTES,
+        upload_id: 'never-answered',
+        original_key: `videos/${id}/original`,
+      });
+      return { owner, id };
+    }
+
+    /** `FOR UPDATE NOWAIT` from another connection: fails while the lock is held. */
+    async function lockIsFree(id: string): Promise<boolean> {
+      try {
+        await dataSource.transaction((manager) =>
+          manager.query(
+            'SELECT id FROM videos WHERE id = $1 FOR UPDATE NOWAIT',
+            [id],
+          ),
+        );
+        return true;
+      } catch (error) {
+        if (
+          error instanceof QueryFailedError &&
+          (error.driverError as { code?: string }).code === '55P03'
+        ) {
+          return false;
+        }
+        throw error;
+      }
+    }
+
+    beforeAll(async () => {
+      silentServer = createServer((socket) => {
+        silentSockets.add(socket);
+        socket.on('close', () => silentSockets.delete(socket));
+      });
+      await new Promise<void>((resolve) =>
+        silentServer.listen(0, '127.0.0.1', resolve),
+      );
+      const { port } = silentServer.address() as AddressInfo;
+
+      // Compiled but not initialized: `onModuleInit` would ensure the bucket
+      // on the silent storage and hang. The server runs inside this Jest
+      // process, so 127.0.0.1 is the right host (not a Compose service).
+      silentModule = await Test.createTestingModule({
+        imports: [
+          TypeOrmModule.forRoot(createTestDataSource(ALL_ENTITIES).options),
+          QueueModule,
+          VideosModule,
+        ],
+      })
+        .overrideProvider(storageConfig.KEY)
+        .useValue({
+          ...TEST_STORAGE_CONFIG,
+          internalEndpoint: `http://127.0.0.1:${port}`,
+        })
+        .overrideProvider(queueConfig.KEY)
+        .useValue(TEST_QUEUE_CONFIG)
+        .compile();
+      silentService = silentModule.get(VideosService);
+    }, 30000);
+
+    beforeEach(() => {
+      // The service reads the export at call time (CommonJS), so replacing it
+      // here shortens every storage deadline of `silentService`.
+      shortTimeout = jest.replaceProperty(
+        videosConstants as { STORAGE_REQUEST_TIMEOUT_MS: number },
+        'STORAGE_REQUEST_TIMEOUT_MS',
+        SILENT_STORAGE_TIMEOUT_MS,
+      );
+    });
+
+    afterEach(() => {
+      shortTimeout.restore();
+    });
+
+    afterAll(async () => {
+      await silentModule?.close();
+      for (const socket of silentSockets) socket.destroy();
+      await new Promise((resolve) => silentServer?.close(resolve));
+    });
+
+    it('should hold the lock while the storage hangs, then fail with STORAGE_TIMEOUT, roll back and release it', async () => {
+      const { owner, id } = await draftOnSilentStorage();
+
+      const complete = silentService.completeUpload(owner.id, id);
+      const settled = complete.catch((error: unknown) => error);
+      await new Promise((resolve) =>
+        setTimeout(resolve, SILENT_STORAGE_TIMEOUT_MS / 2),
+      );
+      expect(await lockIsFree(id)).toBe(false);
+
+      expect(await settled).toBeInstanceOf(StorageTimeoutException);
+      expect(await lockIsFree(id)).toBe(true);
+      const stored = await videoRepository.findOneByOrFail({ id });
+      expect(stored.status).toBe(VideoStatus.RASCUNHO);
+      expect(stored.upload_id).toBe('never-answered');
+    });
+
+    it('should fail the cancel with STORAGE_TIMEOUT, keep the draft and release the lock', async () => {
+      const { owner, id } = await draftOnSilentStorage();
+
+      await expect(
+        silentService.abortUpload(owner.id, id),
+      ).rejects.toBeInstanceOf(StorageTimeoutException);
+
+      expect(await lockIsFree(id)).toBe(true);
+      expect(await videoRepository.findOneBy({ id })).not.toBeNull();
     });
   });
 

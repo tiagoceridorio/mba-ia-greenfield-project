@@ -19,18 +19,22 @@ import { generateSlug } from './slug.util';
 import {
   originalObjectKey,
   SLUG_MAX_ATTEMPTS,
+  STORAGE_REQUEST_TIMEOUT_MS,
   VIDEO_FAILURE_REASONS,
+  VIDEO_ROW_LOCK_TIMEOUT,
 } from './videos.constants';
 import {
   ChannelNotFoundException,
   InvalidPartNumberException,
   InvalidVideoStateException,
   UploadIncompleteException,
+  UploadInProgressException,
   UploadSizeMismatchException,
   VideoNotFoundException,
 } from './videos.exceptions';
 
 const PG_UNIQUE_VIOLATION = '23505';
+const PG_LOCK_NOT_AVAILABLE = '55P03';
 const SLUG_COLUMN = 'slug';
 
 /** Fields of the `pg` driver error read here (`pg` ships no type declarations). */
@@ -47,6 +51,22 @@ function isSlugUniqueViolation(err: unknown): boolean {
     typeof detail === 'string' &&
     detail.includes(`(${SLUG_COLUMN})`)
   );
+}
+
+function isLockNotAvailable(err: unknown): boolean {
+  return (
+    err instanceof QueryFailedError &&
+    (err as QueryFailedError<PgDriverError>).driverError.code ===
+      PG_LOCK_NOT_AVAILABLE
+  );
+}
+
+/**
+ * Deadline of one storage request made under the row lock. Read at call
+ * time, so each request gets its own `STORAGE_REQUEST_TIMEOUT_MS`.
+ */
+function storageDeadline(): AbortSignal {
+  return AbortSignal.timeout(STORAGE_REQUEST_TIMEOUT_MS);
 }
 
 export interface CreateDraftInput {
@@ -179,6 +199,11 @@ export class VideosService {
    * written, so concurrent completes and aborts of the same video are
    * serialized: whoever comes second re-reads the status and gets
    * `INVALID_VIDEO_STATE` instead of a storage `NoSuchUpload`.
+   *
+   * Nothing under the lock waits forever: every storage request has its own
+   * `STORAGE_REQUEST_TIMEOUT_MS` (past it, `StorageTimeoutException` and the
+   * transaction rolls back), and waiting for the lock is bounded by
+   * `VIDEO_ROW_LOCK_TIMEOUT` (`UploadInProgressException`).
    */
   async completeUpload(userId: string, id: string): Promise<Video> {
     const channelId = await this.findOwnerChannelId(userId);
@@ -191,6 +216,7 @@ export class VideosService {
         const parts = await this.storageService.listParts(
           video.original_key,
           uploadId,
+          storageDeadline(),
         );
         if (
           !this.hasEveryPartWithSignedSize(video.declared_size_bytes, parts)
@@ -202,13 +228,18 @@ export class VideosService {
           video.original_key,
           uploadId,
           parts.map(({ partNumber, etag }) => ({ partNumber, etag })),
+          storageDeadline(),
         );
 
         const { contentLength } = await this.storageService.headObject(
           video.original_key,
+          storageDeadline(),
         );
         if (contentLength !== video.declared_size_bytes) {
-          await this.storageService.deleteObject(video.original_key);
+          await this.storageService.deleteObject(
+            video.original_key,
+            storageDeadline(),
+          );
           // Returned, not thrown: throwing here would roll the `erro` back.
           await manager.update(Video, video.id, {
             status: VideoStatus.ERRO,
@@ -255,6 +286,7 @@ export class VideosService {
         await this.storageService.abortMultipartUpload(
           video.original_key,
           video.upload_id!,
+          storageDeadline(),
         );
       } catch (error) {
         // Cancelling is idempotent for the caller: an upload that already
@@ -349,16 +381,29 @@ export class VideosService {
     return this.assertUploading(video);
   }
 
-  /** Locks the video row until the transaction ends, then checks its state. */
+  /**
+   * Locks the video row until the transaction ends, then checks its state.
+   * `SET LOCAL` bounds the wait for a lock held by another complete/cancel and
+   * lasts only until this transaction ends.
+   */
   private async lockUploadingVideo(
     manager: EntityManager,
     channelId: string,
     id: string,
   ): Promise<Video> {
-    const video = await manager.findOne(Video, {
-      where: { id, channel_id: channelId },
-      lock: { mode: 'pessimistic_write' },
-    });
+    await manager.query(`SET LOCAL lock_timeout = '${VIDEO_ROW_LOCK_TIMEOUT}'`);
+    let video: Video | null;
+    try {
+      video = await manager.findOne(Video, {
+        where: { id, channel_id: channelId },
+        lock: { mode: 'pessimistic_write' },
+      });
+    } catch (err) {
+      if (isLockNotAvailable(err)) {
+        throw new UploadInProgressException();
+      }
+      throw err;
+    }
     return this.assertUploading(video);
   }
 
