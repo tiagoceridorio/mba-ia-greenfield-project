@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 8/15 completed
+**SIs:** 9/15 completed
 
 ### SI-03.0 — Linha de base verde
 - **Status:** completed
@@ -107,9 +107,16 @@
   - **Lista de tarefas:** a lista persistente (`TaskCreate`) também não foi criada nesta sessão; o andamento fica só neste arquivo.
 
 ### SI-03.8 — Wrapper tipado de FFmpeg/ffprobe
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** 20 passing — `ffprobe-parser.spec.ts` 8 + `process-runner.spec.ts` 7 + `ffmpeg.service.integration-spec.ts` 5 (ffmpeg 5.1.9 e MinIO reais do Compose), rodados 2× seguidas com o mesmo resultado (~1 s) e terminando sozinhos sem `--forceExit`. Conferido também em 20/12/2026 no container: `npx tsc --noEmit` exit 0; `npx eslint 'src/ffmpeg/**/*.ts' --max-warnings 0` sem erros nem avisos; depois da execução não sobra processo `ffmpeg` (`pgrep` vazio) nem objeto sob `it-ffmpeg/` no bucket `streamtube-storage-it`.
+- **Observations:**
+  - **Sem dependência nova e sem Context7:** o wrapper usa só `child_process.spawn` do Node (módulo nativo), então não houve biblioteca para consultar nem instalar.
+  - **Arquivos:** `src/ffmpeg/ffmpeg.constants.ts` (binários, argumentos do `ffprobe`, filtro e qualidade da thumbnail, limite de linhas de stderr), `process-runner.ts`, `ffprobe-parser.ts`, `ffmpeg.service.ts`, `ffmpeg.module.ts`. O `FfmpegModule` não foi registrado no `AppModule`: quem o importa é o `VideoProcessingModule` (SI-03.9), que só o `WorkerModule` carrega.
+  - **Argumentos globais a mais no `ffmpeg`:** `-nostdin -hide_banner -v error` antes dos argumentos do plano. `-nostdin` evita que o `ffmpeg` tente ler o stdin (que é `ignore` no `spawn`); `-v error` deixa no stderr só as linhas de erro, que é o que o `ProcessFailedError` guarda. Os comandos do plano (`-ss` antes de `-i`, `-map 0:v:0 -map 0:a:0? -c copy -movflags +faststart -f mp4`) ficaram iguais. `atSeconds` vai com 3 casas (`toFixed(3)`) e valor negativo ou não finito lança `RangeError`.
+  - **Abort:** `runProcess` mata o filho com `SIGKILL` e só rejeita no evento `close`, ou seja, depois que o processo saiu. O erro é `ProcessAbortedError` com `name === 'AbortError'`. Com o `signal` já abortado, rejeita sem chamar `spawn`. O stderr fica limitado a 64 KiB durante a execução e o erro guarda as últimas 20 linhas.
+  - **`ProbeResult` todo anulável:** além de `audio_codec`, os campos `duration_seconds`, `width`, `height`, `video_codec`, `container_format` e `bitrate` voltam `null` quando o `ffprobe` não os informa ou informa `N/A` (as colunas da entidade já são anuláveis). Duração e bitrate caem para os valores do stream de vídeo quando o `format` não os traz. O SI-03.9 precisa tratar `duration_seconds = null` ao calcular `thumbnailOffsetSeconds`.
+  - **Fixture e teste de abort:** o vídeo de 3 s (`testsrc` 320x240 + `sine`, H.264/AAC) é gerado com `ffmpeg` numa pasta temporária no `beforeAll` e sobe para `it-ffmpeg/<uuid>/` no bucket `streamtube-storage-it`; nenhum arquivo binário foi versionado. O fixture sai com `moov` depois de `mdat` (padrão do muxer mp4), e o teste confere isso antes de verificar que o remux inverte a ordem. Como o remux de 3 s termina em milissegundos, o teste de abort usa um servidor HTTP local que envia os primeiros 4 KiB e não termina a resposta: o `ffmpeg` fica bloqueado lendo, o teste confirma com `pgrep -f <uuid da URL>` que ele está rodando, aborta, e confere a rejeição em menos de 2 s e que o processo sumiu.
+  - **Sem teste de compilação do módulo:** o plano não pede um para o `FfmpegModule`, que não tem imports configurados; a integração já compila o módulo junto com o `StorageModule`.
 
 ### SI-03.9 — Política de processamento do vídeo (VideoProcessingService)
 - **Status:** pending
