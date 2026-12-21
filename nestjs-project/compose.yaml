@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.dev
+    restart: unless-stopped
     ports:
       - 3000:3000
     volumes:
@@ -18,11 +19,14 @@ services:
         condition: service_healthy
 
   # Video processing worker (TD-05): same image and code as the API, no HTTP
-  # port. Scratch files live in a dedicated named volume (TD-06).
+  # port. Scratch files live in a dedicated named volume (TD-06). Restarted
+  # when it exits: on the first `up -d` the command exits (127) until
+  # `npm install` has run, and Docker keeps retrying until it does.
   video-worker:
     build:
       context: .
       dockerfile: Dockerfile.dev
+    restart: unless-stopped
     command: npm run start:worker:dev
     volumes:
       - .:/home/node/app

@@ -76,7 +76,7 @@ docker compose exec nestjs-api npm run migration:run
 docker compose exec -d nestjs-api npm run start:dev
 ```
 
-O worker (`video-worker`) sobe sozinho com o `docker compose up -d`: o comando do container já é `npm run start:worker:dev`. Ele está pronto quando `docker compose logs video-worker` mostra `listening on queue "video-processing"`.
+O worker (`video-worker`) sobe com o `docker compose up -d`: o comando do container já é `npm run start:worker:dev`. Na primeira vez, antes do `npm install`, esse comando ainda não existe e o container sai (código 127); como `video-worker` e `nestjs-api` têm `restart: unless-stopped`, o Docker volta a subi-lo sozinho (com espera crescente entre as tentativas, de até 1 minuto) e ele passa a rodar assim que o `npm install` termina — não é preciso subi-lo à mão. Ele está pronto quando `docker compose logs video-worker` mostra `listening on queue "video-processing"`; para não esperar a próxima tentativa, rode `docker compose restart video-worker`.
 
 Serviços disponíveis:
 

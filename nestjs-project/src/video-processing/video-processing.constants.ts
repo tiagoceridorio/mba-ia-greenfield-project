@@ -19,6 +19,23 @@ export const SCRATCH_FILES = {
   THUMBNAIL: 'thumbnail.jpg',
 } as const;
 
+/**
+ * Grace after `processing_started_at` before the sweeper enqueues a video in
+ * `processando` that has no job at all (an enqueue lost with Valkey down,
+ * TD-08). Keeps it from racing a `complete` that has just enqueued.
+ */
+export const VIDEO_MISSING_JOB_GRACE_MS = 2 * 60_000;
+
+/**
+ * Wait before the next delivery of a job that hit a transient infrastructure
+ * error (Postgres or storage unreachable). The job is moved back to `delayed`
+ * without spending an attempt (TD-08), so a short outage is not an `erro`.
+ */
+export const VIDEO_PROCESSING_INFRA_RETRY_DELAY_MS = 15_000;
+
+/** Wait before calling `Worker.run()` again after it rejected. */
+export const VIDEO_WORKER_RESTART_DELAY_MS = 5_000;
+
 export const VIDEO_PROCESSING_FAILURE_REASONS = {
   SIZE_EXCEEDED: 'SIZE_EXCEEDED',
   PROBE_FAILED: 'PROBE_FAILED',

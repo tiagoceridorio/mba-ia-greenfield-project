@@ -1,12 +1,20 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, LessThan, type FindOptionsWhere, type Repository } from 'typeorm';
+import {
+  And,
+  In,
+  LessThan,
+  MoreThanOrEqual,
+  type FindOptionsWhere,
+  type Repository,
+} from 'typeorm';
 import videoConfig from '../config/video.config';
 import { StorageService } from '../storage/storage.service';
 import { Video, VideoStatus } from '../videos/entities/video.entity';
 import { VideoProcessingQueue } from '../videos/queue/video-processing.queue';
 import { VIDEO_STORAGE_PREFIX } from '../videos/videos.constants';
+import { VIDEO_MISSING_JOB_GRACE_MS } from './video-processing.constants';
 
 const MS_PER_HOUR = 60 * 60 * 1000;
 
@@ -117,12 +125,53 @@ export class VideoSweeperService {
   }
 
   /**
-   * Re-enqueues videos stuck in `processando` for longer than the processing
-   * timeout (a lost job, or an enqueue that failed after the status update).
-   * A video whose job is running is left alone.
+   * Re-enqueues videos in `processando` that are not making progress:
+   *
+   * - past the processing timeout, whatever their job (a lost or failed job):
+   *   the job is replaced unless it is running, and the stuck clock restarts;
+   * - before it, past `VIDEO_MISSING_JOB_GRACE_MS`, only the ones with no job
+   *   at all in the queue (an enqueue lost with Valkey down, TD-08). Any
+   *   existing job is left alone and `processing_started_at` is not touched,
+   *   so the timeout path above still applies to them later.
    */
   async requeueStuckProcessing(now: Date): Promise<number> {
     const cutoff = new Date(now.getTime() - this.config.processingTimeoutMs);
+    const requeued = await this.requeuePastTimeout(now, cutoff);
+    return requeued + (await this.enqueueMissingJobs(now, cutoff));
+  }
+
+  private async enqueueMissingJobs(now: Date, cutoff: Date): Promise<number> {
+    const graceCutoff = new Date(now.getTime() - VIDEO_MISSING_JOB_GRACE_MS);
+    if (graceCutoff <= cutoff) return 0;
+    const candidates = await this.videoRepository.find({
+      where: {
+        status: VideoStatus.PROCESSANDO,
+        processing_started_at: And(
+          MoreThanOrEqual(cutoff),
+          LessThan(graceCutoff),
+        ),
+      },
+      select: { id: true },
+    });
+
+    let enqueued = 0;
+    for (const { id } of candidates) {
+      try {
+        if (await this.processingQueue.enqueueIfMissing(id)) {
+          this.logger.warn(`video ${id}: processando without a job; enqueued`);
+          enqueued += 1;
+        }
+      } catch (error) {
+        this.logger.error(
+          `could not enqueue the missing job of video ${id}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
+    }
+    return enqueued;
+  }
+
+  private async requeuePastTimeout(now: Date, cutoff: Date): Promise<number> {
     const stuck = await this.videoRepository.find({
       where: {
         status: VideoStatus.PROCESSANDO,

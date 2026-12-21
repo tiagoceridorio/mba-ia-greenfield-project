@@ -23,6 +23,7 @@ import {
   originalObjectKey,
   SLUG_MAX_ATTEMPTS,
   STORAGE_REQUEST_TIMEOUT_MS,
+  VIDEO_ENQUEUE_TIMEOUT_MS,
   VIDEO_FAILURE_REASONS,
   VIDEO_ROW_LOCK_TIMEOUT,
 } from './videos.constants';
@@ -381,15 +382,33 @@ export class VideosService {
   /**
    * The video is already committed in `processando`; a failed enqueue is left
    * for the sweeper to re-enqueue (TD-08), so it must not fail the request.
+   * With Valkey down the add does not fail fast (ioredis offline queue), so
+   * the wait is bounded by `VIDEO_ENQUEUE_TIMEOUT_MS`. A late add that still
+   * lands is harmless: `jobId = videoId` keeps one job per video.
    */
   private async enqueueProcessing(videoId: string): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `enqueue did not answer within ${VIDEO_ENQUEUE_TIMEOUT_MS} ms`,
+            ),
+          ),
+        VIDEO_ENQUEUE_TIMEOUT_MS,
+      );
+    });
     try {
-      await this.videoProcessingQueue.enqueue(videoId);
+      // `race` subscribes to the add, so its late rejection is not unhandled.
+      await Promise.race([this.videoProcessingQueue.enqueue(videoId), timeout]);
     } catch (err) {
       this.logger.error(
         `Could not enqueue processing of video ${videoId}; the sweeper will retry`,
         err instanceof Error ? err.stack : String(err),
       );
+    } finally {
+      clearTimeout(timer);
     }
   }
 

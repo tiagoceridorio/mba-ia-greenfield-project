@@ -63,6 +63,7 @@ describe('VideoProcessingQueue (integration — Valkey)', () => {
   }, 30000);
 
   beforeEach(async () => {
+    // `drain(true)` also removes delayed jobs.
     await queue.drain(true);
     await queue.clean(0, 0, 'active');
     await queue.clean(0, 0, 'completed');
@@ -112,6 +113,70 @@ describe('VideoProcessingQueue (integration — Valkey)', () => {
 
       const counts = await queue.getJobCounts('waiting', 'delayed', 'active');
       expect(counts.waiting + counts.delayed + counts.active).toBe(1);
+    });
+  });
+
+  describe('enqueueIfMissing', () => {
+    it('should add the job and return true when the video has none', async () => {
+      const videoId = randomUUID();
+
+      await expect(producer.enqueueIfMissing(videoId)).resolves.toBe(true);
+
+      const job = await queue.getJob(videoId);
+      expect(job!.name).toBe(PROCESS_VIDEO_JOB);
+      expect(job!.opts).toMatchObject({ attempts: 3 });
+      expect(await job!.getState()).toBe('waiting');
+    });
+
+    it('should return false and keep the single waiting job', async () => {
+      const videoId = randomUUID();
+      await producer.enqueue(videoId);
+      const before = await queue.getJob(videoId);
+
+      await expect(producer.enqueueIfMissing(videoId)).resolves.toBe(false);
+
+      const after = await queue.getJob(videoId);
+      expect(after!.timestamp).toBe(before!.timestamp);
+      expect(await queue.getWaitingCount()).toBe(1);
+    });
+
+    it('should return false and leave an active job untouched', async () => {
+      const videoId = randomUUID();
+      await producer.enqueue(videoId);
+      const active = await takeNextJob(randomUUID());
+
+      await expect(producer.enqueueIfMissing(videoId)).resolves.toBe(false);
+
+      const job = await queue.getJob(videoId);
+      expect(await job!.getState()).toBe('active');
+      expect(job!.processedOn).toBe(active.processedOn);
+    });
+
+    it('should return false and leave a delayed job untouched', async () => {
+      const videoId = randomUUID();
+      await producer.enqueue(videoId);
+      const token = randomUUID();
+      const active = await takeNextJob(token);
+      await active.moveToDelayed(Date.now() + 60000, token);
+
+      await expect(producer.enqueueIfMissing(videoId)).resolves.toBe(false);
+
+      expect(await (await queue.getJob(videoId))!.getState()).toBe('delayed');
+      expect(await queue.getWaitingCount()).toBe(0);
+    });
+
+    it('should return false and keep a failed job with its reason', async () => {
+      const videoId = randomUUID();
+      await producer.enqueue(videoId);
+      const token = randomUUID();
+      const active = await takeNextJob(token);
+      await active.moveToFailed(new UnrecoverableError('boom'), token);
+
+      await expect(producer.enqueueIfMissing(videoId)).resolves.toBe(false);
+
+      const job = await queue.getJob(videoId);
+      expect(await job!.getState()).toBe('failed');
+      expect(job!.failedReason).toBe('boom');
     });
   });
 

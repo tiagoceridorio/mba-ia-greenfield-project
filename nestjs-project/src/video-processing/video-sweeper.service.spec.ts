@@ -1,6 +1,7 @@
+import { Logger } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { In, LessThan } from 'typeorm';
+import { And, In, LessThan, MoreThanOrEqual } from 'typeorm';
 import videoConfig from '../config/video.config';
 import {
   type PendingMultipartUpload,
@@ -8,6 +9,7 @@ import {
 } from '../storage/storage.service';
 import { Video, VideoStatus } from '../videos/entities/video.entity';
 import { VideoProcessingQueue } from '../videos/queue/video-processing.queue';
+import { VIDEO_MISSING_JOB_GRACE_MS } from './video-processing.constants';
 import { VideoSweeperService } from './video-sweeper.service';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -32,7 +34,7 @@ describe('VideoSweeperService', () => {
     listMultipartUploads: jest.fn(),
     abortMultipartUpload: jest.fn(),
   };
-  const queue = { requeue: jest.fn() };
+  const queue = { requeue: jest.fn(), enqueueIfMissing: jest.fn() };
 
   beforeEach(async () => {
     jest.resetAllMocks();
@@ -213,6 +215,87 @@ describe('VideoSweeperService', () => {
         { processing_started_at: NOW },
       );
       expect(requeued).toBe(1);
+    });
+  });
+
+  describe('requeueStuckProcessing — videos without a job', () => {
+    const GRACE_CUTOFF = new Date(NOW.getTime() - VIDEO_MISSING_JOB_GRACE_MS);
+
+    it('should look, after the grace, only before the timeout cut-off', async () => {
+      await service.requeueStuckProcessing(NOW);
+
+      expect(repository.find).toHaveBeenNthCalledWith(2, {
+        where: {
+          status: VideoStatus.PROCESSANDO,
+          processing_started_at: And(
+            MoreThanOrEqual(PROCESSING_CUTOFF),
+            LessThan(GRACE_CUTOFF),
+          ),
+        },
+        select: { id: true },
+      });
+    });
+
+    it('should enqueue a video with no job and leave processing_started_at alone', async () => {
+      repository.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'lost' }]);
+      queue.enqueueIfMissing.mockResolvedValue(true);
+
+      const requeued = await service.requeueStuckProcessing(NOW);
+
+      expect(queue.enqueueIfMissing).toHaveBeenCalledWith('lost');
+      expect(queue.requeue).not.toHaveBeenCalled();
+      expect(repository.update).not.toHaveBeenCalled();
+      expect(requeued).toBe(1);
+    });
+
+    it('should not count a video whose job already exists', async () => {
+      repository.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'queued' }]);
+      queue.enqueueIfMissing.mockResolvedValue(false);
+
+      await expect(service.requeueStuckProcessing(NOW)).resolves.toBe(0);
+    });
+
+    it('should count both paths and go on when one enqueue fails', async () => {
+      jest.spyOn(Logger.prototype, 'error').mockImplementation();
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      repository.find
+        .mockResolvedValueOnce([{ id: 'stuck' }])
+        .mockResolvedValueOnce([{ id: 'broken' }, { id: 'lost' }]);
+      queue.requeue.mockResolvedValue(true);
+      queue.enqueueIfMissing
+        .mockRejectedValueOnce(new Error('Valkey down'))
+        .mockResolvedValueOnce(true);
+
+      const requeued = await service.requeueStuckProcessing(NOW);
+
+      expect(queue.enqueueIfMissing).toHaveBeenCalledTimes(2);
+      expect(requeued).toBe(2);
+    });
+
+    it('should skip the query when the timeout is shorter than the grace', async () => {
+      const module = await Test.createTestingModule({
+        providers: [
+          VideoSweeperService,
+          { provide: getRepositoryToken(Video), useValue: repository },
+          { provide: StorageService, useValue: storage },
+          { provide: VideoProcessingQueue, useValue: queue },
+          {
+            provide: videoConfig.KEY,
+            useValue: {
+              staleUploadHours: STALE_UPLOAD_HOURS,
+              processingTimeoutMs: VIDEO_MISSING_JOB_GRACE_MS,
+            },
+          },
+        ],
+      }).compile();
+
+      await module.get(VideoSweeperService).requeueStuckProcessing(NOW);
+
+      expect(repository.find).toHaveBeenCalledTimes(1);
     });
   });
 

@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -17,6 +18,7 @@ import { VideoProcessingQueue } from './queue/video-processing.queue';
 import {
   SLUG_MAX_ATTEMPTS,
   STORAGE_REQUEST_TIMEOUT_MS,
+  VIDEO_ENQUEUE_TIMEOUT_MS,
 } from './videos.constants';
 import {
   ChannelNotFoundException,
@@ -483,6 +485,54 @@ describe('VideosService', () => {
 
       expect(result.status).toBe(VideoStatus.PROCESSANDO);
       expect(manager.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('should answer in processando after VIDEO_ENQUEUE_TIMEOUT_MS when the enqueue hangs (Valkey down)', async () => {
+      jest.useFakeTimers();
+      const errorLog = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      try {
+        const mocks = await setup();
+        const { service, queue } = mocks;
+        readyToComplete(mocks);
+        queue.enqueue.mockReturnValue(new Promise<void>(() => undefined));
+
+        let settled = false;
+        const result = service
+          .completeUpload(USER_ID, 'video-1')
+          .finally(() => {
+            settled = true;
+          });
+        await jest.advanceTimersByTimeAsync(VIDEO_ENQUEUE_TIMEOUT_MS - 1);
+        expect(settled).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+
+        await expect(result).resolves.toMatchObject({
+          status: VideoStatus.PROCESSANDO,
+        });
+        expect(errorLog).toHaveBeenCalledWith(
+          'Could not enqueue processing of video video-1; the sweeper will retry',
+          expect.stringContaining(`${VIDEO_ENQUEUE_TIMEOUT_MS} ms`),
+        );
+      } finally {
+        jest.useRealTimers();
+        errorLog.mockRestore();
+      }
+    });
+
+    it('should not leave the enqueue timer behind when the enqueue answers', async () => {
+      jest.useFakeTimers();
+      try {
+        const mocks = await setup();
+        readyToComplete(mocks);
+
+        await mocks.service.completeUpload(USER_ID, 'video-1');
+
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it('should throw VIDEO_NOT_FOUND without opening a transaction when the user has no channel', async () => {
