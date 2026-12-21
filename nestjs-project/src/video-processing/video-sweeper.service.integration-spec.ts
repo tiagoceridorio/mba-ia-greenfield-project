@@ -2,7 +2,7 @@ import { getQueueToken } from '@nestjs/bullmq';
 import { ConfigModule, type ConfigType } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { type Queue, Worker } from 'bullmq';
+import { type Queue, UnrecoverableError, Worker } from 'bullmq';
 import { randomBytes, randomUUID } from 'crypto';
 import { DataSource, type Repository } from 'typeorm';
 import { RefreshToken } from '../auth/entities/refresh-token.entity';
@@ -29,6 +29,7 @@ import {
 import { VideoProcessingQueue } from '../videos/queue/video-processing.queue';
 import { VideoQueueModule } from '../videos/queue/video-queue.module';
 import { originalObjectKey } from '../videos/videos.constants';
+import { VIDEO_MISSING_JOB_GRACE_MS } from './video-processing.constants';
 import { VideoSweeperService } from './video-sweeper.service';
 
 jest.setTimeout(60000);
@@ -277,16 +278,76 @@ describe('VideoSweeperService (integration — Postgres, MinIO, Valkey)', () => 
       expect(row.processing_started_at!.getTime()).toBe(now.getTime());
     });
 
-    it('should leave a recent processando video alone', async () => {
+    it('should leave a processando video without a job alone within the grace', async () => {
       const now = new Date();
       const video = await createProcessing(now);
 
-      const result = await sweeper.sweep(after(now, HOUR_MS));
+      const result = await sweeper.sweep(
+        after(now, VIDEO_MISSING_JOB_GRACE_MS - 1000),
+      );
 
       expect(result.requeuedVideos).toBe(0);
       expect(await processingQueue.getJob(video.id)).toBeUndefined();
       const row = await videoRepository.findOneByOrFail({ id: video.id });
       expect(row.processing_started_at!.getTime()).toBe(now.getTime());
+    });
+
+    it('should enqueue a processando video without a job after the grace, before the timeout, keeping processing_started_at', async () => {
+      const now = new Date();
+      const video = await createProcessing(now);
+
+      const result = await sweeper.sweep(
+        after(now, VIDEO_MISSING_JOB_GRACE_MS + MINUTE_MS),
+      );
+
+      expect(result.requeuedVideos).toBe(1);
+      const job = await processingQueue.getJob(video.id);
+      expect(job!.name).toBe(PROCESS_VIDEO_JOB);
+      expect(await job!.getState()).toBe('waiting');
+      const row = await videoRepository.findOneByOrFail({ id: video.id });
+      expect(row.processing_started_at!.getTime()).toBe(now.getTime());
+    });
+
+    it('should not touch an existing waiting job of a video before the timeout', async () => {
+      const now = new Date();
+      const video = await createProcessing(now);
+      await producer.enqueue(video.id);
+      const before = await processingQueue.getJob(video.id);
+
+      const result = await sweeper.sweep(after(now, HOUR_MS));
+
+      expect(result.requeuedVideos).toBe(0);
+      const job = await processingQueue.getJob(video.id);
+      expect(job!.timestamp).toBe(before!.timestamp);
+      expect(await processingQueue.getWaitingCount()).toBe(1);
+    });
+
+    it('should not touch a delayed job of a video before the timeout', async () => {
+      const now = new Date();
+      const video = await createProcessing(now);
+      await producer.enqueue(video.id);
+      const token = randomUUID();
+      const active = await worker.getNextJob(token);
+      await active!.moveToDelayed(Date.now() + HOUR_MS, token);
+
+      const result = await sweeper.sweep(after(now, HOUR_MS));
+
+      expect(result.requeuedVideos).toBe(0);
+      expect(await processingQueue.getJobState(video.id)).toBe('delayed');
+    });
+
+    it('should not touch a failed job of a video before the timeout', async () => {
+      const now = new Date();
+      const video = await createProcessing(now);
+      await producer.enqueue(video.id);
+      const token = randomUUID();
+      const active = await worker.getNextJob(token);
+      await active!.moveToFailed(new UnrecoverableError('boom'), token);
+
+      const result = await sweeper.sweep(after(now, HOUR_MS));
+
+      expect(result.requeuedVideos).toBe(0);
+      expect(await processingQueue.getJobState(video.id)).toBe('failed');
     });
   });
 });

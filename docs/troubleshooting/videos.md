@@ -57,8 +57,11 @@ O log da varredura tem o formato `sweep done: N multipart upload(s) aborted, N d
 - O `video-worker` está parado ou caiu. Sem worker, os jobs ficam em `wait`.
 - O worker morreu no meio do job, ou o enqueue falhou depois do commit `rascunho → processando` (dual-write).
 - Fila longa: a concorrência é 1, então um vídeo grande segura os seguintes.
+- Postgres ou MinIO fora do ar: o job volta para `delayed` a cada 15 s sem gastar tentativa (log `infrastructure unavailable (...); retrying in 15 s without spending an attempt`) até o serviço voltar.
 
-**O que acontece sozinho:** a cada 15 min o sweeper procura vídeos em `processando` com `processing_started_at` mais antigo que `VIDEO_PROCESSING_TIMEOUT_MS` (2 h). Se o job do vídeo está `active`, não mexe. Se está `completed`/`failed` ou não existe, remove o job antigo, atualiza `processing_started_at` e re-enfileira (per `phase-03-videos/TD-08`). O processamento é idempotente: o worker ignora o job se o vídeo não está em `processando`, e reescreve as mesmas chaves a cada tentativa.
+**O que acontece sozinho:** a cada 15 min o sweeper procura vídeos em `processando` com `processing_started_at` mais antigo que `VIDEO_PROCESSING_TIMEOUT_MS` (2 h). Se o job do vídeo está `active`, não mexe. Se está `completed`/`failed` ou não existe, remove o job antigo, atualiza `processing_started_at` e re-enfileira (per `phase-03-videos/TD-08`). Antes do prazo, um vídeo em `processando` há mais de 2 min (`VIDEO_MISSING_JOB_GRACE_MS`) **sem nenhum job** na fila (enqueue perdido com o Valkey fora) é enfileirado na mesma varredura, sem mexer em `processing_started_at` (log `video <id>: processando without a job; enqueued`); um job existente, em qualquer estado, não é tocado por esse caminho. O processamento é idempotente: o worker ignora o job se o vídeo não está em `processando`, e reescreve as mesmas chaves a cada tentativa.
+
+Com o Valkey fora, o `POST /videos/:id/upload/complete` responde `200` em cerca de 3 s (`VIDEO_ENQUEUE_TIMEOUT_MS`) com o vídeo em `processando`, e o sweeper enfileira o job depois que o Valkey volta.
 
 **Como verificar:**
 
@@ -72,7 +75,7 @@ docker compose exec valkey valkey-cli llen streamtube:video-processing:wait
 docker compose exec valkey valkey-cli llen streamtube:video-processing:active
 ```
 
-Se o worker caiu: `docker compose up -d video-worker`. O log deve mostrar `connected, listening on queue "video-processing"` e, para cada job, `video <id>: processing started (attempt N)` e depois `video <id>: processing finished`.
+Se o worker caiu: o container tem `restart: unless-stopped` e o Docker o sobe de novo; se ele foi parado à mão, `docker compose up -d video-worker`. Se o laço de consumo do BullMQ falhar com o processo vivo, o log mostra `video-processing worker stopped with an error; restarting in 5 s` e o worker volta a consumir sozinho. O log deve mostrar `connected, listening on queue "video-processing"` e, para cada job, `video <id>: processing started (attempt N)` e depois `video <id>: processing finished`.
 
 ---
 
@@ -92,7 +95,7 @@ docker compose logs video-worker | grep 'marked as erro'
 | `PROBE_FAILED` | Worker, sem retry | O `ffprobe` não conseguiu ler o arquivo: arquivo corrompido, truncado ou que não é vídeo. Log: `marked as erro (PROBE_FAILED)`. Refaça o upload com um arquivo válido. |
 | `SIZE_EXCEEDED` | Worker, sem retry | O objeto armazenado passa do teto de 10 GB (10737418240 bytes). O teto é a constante `VIDEO_MAX_SIZE_BYTES` em `src/videos/videos.constants.ts`, fixa pelo requisito e sem variável de ambiente; o banco também a garante pelo CHECK `CHK_videos_declared_size_bytes`. |
 | `PROCESSING_TIMEOUT` | Worker, sem retry | O job passou de `VIDEO_PROCESSING_TIMEOUT_MS` (2 h). O consumer aborta o FFmpeg e todas as chamadas ao storage, e o job falha no prazo mesmo que alguma chamada (storage ou banco) fique pendurada sem respeitar o sinal. Arquivo muito grande para o tempo configurado, FFmpeg travado ou storage/banco sem responder. Se o prazo venceu antes de o worker reivindicar o vídeo (banco pendurado), o log mostra `failed (PROCESSING_TIMEOUT) without a claim by this worker` e o vídeo continua `processando` até o sweeper reenfileirar. |
-| `RETRIES_EXHAUSTED` | Worker | Falha transitória (MinIO, Valkey, banco ou disco de scratch) repetida em todas as `VIDEO_PROCESSING_ATTEMPTS` tentativas (3, backoff exponencial a partir de 10 s). Antes da última tentativa o log mostra `attempt N failed (...); will retry`. Veja o `failedReason` do job e os erros anteriores no log do worker. |
+| `RETRIES_EXHAUSTED` | Worker | Falha transitória repetida em todas as `VIDEO_PROCESSING_ATTEMPTS` tentativas (3, backoff exponencial a partir de 10 s). Postgres ou MinIO inalcançáveis (conexão recusada/encerrada, DNS, SQLSTATE `08xxx`/`57P01-03`) não gastam tentativa: o job é adiado 15 s e tentado de novo. Antes da última tentativa o log mostra `attempt N failed (...); will retry`. Veja o `failedReason` do job e os erros anteriores no log do worker. |
 
 **Execução duplicada do mesmo vídeo.** O BullMQ entrega um job pelo menos uma vez: se o lock se perde (job dado como *stalled*) ou há dois workers, o mesmo vídeo pode rodar duas vezes ao mesmo tempo. Cada execução reivindica o vídeo gravando um `processing_token` novo; só a dona do token grava `pronto` ou `erro`. A execução que perdeu a posse registra `lost ownership` / `another run took over` / `not marked as erro (...); the run lost ownership` e não altera a linha — não é erro, a outra execução decide o status. Para ver quem é a dona: `select id, status, processing_token, processing_started_at from videos where id = '<id>'`.
 

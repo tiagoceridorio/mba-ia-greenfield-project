@@ -1,4 +1,5 @@
 import { getQueueToken } from '@nestjs/bullmq';
+import { Logger } from '@nestjs/common';
 import { ConfigModule, type ConfigType } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -31,8 +32,12 @@ import {
 import { VideoQueueModule } from '../videos/queue/video-queue.module';
 import { originalObjectKey } from '../videos/videos.constants';
 import { VideoProcessingConsumer } from './video-processing.consumer';
-import { VIDEO_PROCESSING_FAILURE_REASONS } from './video-processing.constants';
+import {
+  VIDEO_PROCESSING_FAILURE_REASONS,
+  VIDEO_PROCESSING_INFRA_RETRY_DELAY_MS,
+} from './video-processing.constants';
 import { VideoProcessingModule } from './video-processing.module';
+import { VideoProcessingService } from './video-processing.service';
 
 jest.setTimeout(60000);
 
@@ -86,6 +91,7 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
   let producer: VideoProcessingQueue;
   let queue: Queue<ProcessVideoJobData>;
   let storage: StorageService;
+  let processing: VideoProcessingService;
   let dataSource: DataSource;
   let videoRepository: Repository<Video>;
   let scratchRoot: string;
@@ -152,6 +158,7 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
     producer = module.get(VideoProcessingQueue);
     queue = module.get(getQueueToken(VIDEO_PROCESSING_QUEUE));
     storage = module.get(StorageService);
+    processing = module.get(VideoProcessingService);
     dataSource = module.get(DataSource);
     videoRepository = dataSource.getRepository(Video);
 
@@ -211,6 +218,68 @@ describe('VideoProcessingConsumer (integration — Valkey, Postgres, MinIO, ffmp
       (row) => row.status !== VideoStatus.PROCESSANDO,
     );
     expect(failedVideo.status).toBe(VideoStatus.ERRO);
+    expect(failedVideo.failure_reason).toBe(
+      VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+    );
+  });
+
+  it('should delay the job without spending an attempt when Postgres is unreachable, then process it normally', async () => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const video = await createProcessingVideo(
+      Buffer.from('definitely not a video file'),
+    );
+    const claim = jest.spyOn(processing, 'claim');
+    // First delivery: the connection to Postgres is refused.
+    claim.mockRejectedValueOnce(
+      Object.assign(new Error('connect ECONNREFUSED 172.18.0.2:5432'), {
+        code: 'ECONNREFUSED',
+      }),
+    );
+
+    await producer.enqueue(video.id);
+
+    const delayed = await waitFor(
+      'the job to be delayed',
+      async () => {
+        const job = await queue.getJob(video.id);
+        return { job, state: await job?.getState() };
+      },
+      ({ state }) => state === 'delayed',
+    );
+    expect(delayed.job!.attemptsMade).toBe(0);
+    // BullMQ scores the delayed set with `timestamp * 0x1000 + counter`.
+    const client = await queue.client;
+    const score = await client.zscore(queue.keys.delayed, video.id);
+    const delayedUntil = Math.floor(Number(score) / 0x1000);
+    expect(delayedUntil - Date.now()).toBeGreaterThan(
+      VIDEO_PROCESSING_INFRA_RETRY_DELAY_MS - 2000,
+    );
+    expect(delayed.job!.failedReason).toBeUndefined();
+    const row = await videoRepository.findOneByOrFail({ id: video.id });
+    expect(row.status).toBe(VideoStatus.PROCESSANDO);
+
+    // Skip the fixed wait: the next delivery reaches the database.
+    await delayed.job!.promote();
+
+    const failedJob = await waitFor(
+      'the job to reach failed',
+      async () => {
+        const job = await queue.getJob(video.id);
+        return { job, state: await job?.getState() };
+      },
+      ({ state }) => state === 'failed',
+    );
+    // Only the delivery that reached the file spent an attempt.
+    expect(failedJob.job!.attemptsMade).toBe(1);
+    expect(failedJob.job!.failedReason).toBe(
+      VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+    );
+    expect(claim).toHaveBeenCalledTimes(2);
+    const failedVideo = await waitFor(
+      'the video to reach erro',
+      () => videoRepository.findOneByOrFail({ id: video.id }),
+      (current) => current.status !== VideoStatus.PROCESSANDO,
+    );
     expect(failedVideo.failure_reason).toBe(
       VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
     );

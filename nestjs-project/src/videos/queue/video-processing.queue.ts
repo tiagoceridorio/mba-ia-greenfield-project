@@ -42,6 +42,20 @@ export class VideoProcessingQueue {
   }
 
   /**
+   * Enqueues the video only when the queue has no job for it in any state
+   * (waiting, delayed, active, failed…): returns `true` when it added one.
+   * An existing job is never touched. A job added meanwhile by someone else
+   * is not duplicated either: `jobId = videoId` makes the add a no-op.
+   */
+  async enqueueIfMissing(videoId: string): Promise<boolean> {
+    if (await this.queue.getJob(videoId)) {
+      return false;
+    }
+    await this.enqueue(videoId);
+    return true;
+  }
+
+  /**
    * Re-enqueues a video for processing. Returns `false` without touching the
    * job when it is currently being processed (an active job cannot be removed);
    * otherwise replaces any previous job with a fresh one and returns `true`.

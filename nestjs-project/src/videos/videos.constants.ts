@@ -54,6 +54,15 @@ export const STORAGE_REQUEST_TIMEOUT_MS = 30_000;
  */
 export const VIDEO_ROW_LOCK_TIMEOUT = '10s';
 
+/**
+ * How long `upload/complete` waits for the `process-video` job to be added.
+ * With Valkey down, the BullMQ producer keeps the command in the ioredis
+ * offline queue for minutes (`maxRetriesPerRequest` 20 reconnections); the
+ * video is already committed in `processando`, so the request answers after
+ * this bound and the sweeper enqueues the missing job (TD-08).
+ */
+export const VIDEO_ENQUEUE_TIMEOUT_MS = 3_000;
+
 export const VIDEO_FAILURE_REASONS = {
   SIZE_MISMATCH: 'SIZE_MISMATCH',
 } as const;

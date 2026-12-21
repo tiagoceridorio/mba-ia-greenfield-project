@@ -1,12 +1,16 @@
 import { Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import { type Job, UnrecoverableError } from 'bullmq';
+import { DelayedError, type Job, UnrecoverableError } from 'bullmq';
 import { randomUUID } from 'crypto';
 import videoConfig from '../config/video.config';
 import type { ProcessVideoJobData } from '../videos/queue/video-queue.constants';
 import { VideoProcessingConsumer } from './video-processing.consumer';
-import { VIDEO_PROCESSING_FAILURE_REASONS } from './video-processing.constants';
+import {
+  VIDEO_PROCESSING_FAILURE_REASONS,
+  VIDEO_PROCESSING_INFRA_RETRY_DELAY_MS,
+  VIDEO_WORKER_RESTART_DELAY_MS,
+} from './video-processing.constants';
 import {
   VideoProcessingFailure,
   type VideoProcessingFailureReason,
@@ -19,13 +23,27 @@ import {
 const TIMEOUT_MS = 5000;
 const ATTEMPTS = 3;
 
-function buildJob(attemptsMade: number): Job<ProcessVideoJobData> {
+type MoveToDelayed = jest.Mock<Promise<void>, [number, string?]>;
+
+function buildJob(attemptsMade: number): Job<ProcessVideoJobData> & {
+  moveToDelayed: MoveToDelayed;
+} {
   return {
     data: { videoId: randomUUID() },
     attemptsMade,
     opts: { attempts: ATTEMPTS },
-  } as unknown as Job<ProcessVideoJobData>;
+    moveToDelayed: jest
+      .fn<Promise<void>, [number, string?]>()
+      .mockResolvedValue(undefined),
+  } as unknown as Job<ProcessVideoJobData> & { moveToDelayed: MoveToDelayed };
 }
+
+/** A Postgres/storage outage as the drivers report it (socket error code). */
+function outage(code = 'ECONNREFUSED'): Error {
+  return Object.assign(new Error(`connect ${code} db:5432`), { code });
+}
+
+const LOCK_TOKEN = 'lock-token';
 
 function claimOf(job: Job<ProcessVideoJobData>): ProcessingClaim {
   return {
@@ -317,13 +335,236 @@ describe('VideoProcessingConsumer', () => {
       },
     );
 
-    it('should rethrow transient errors as they are so BullMQ retries them', async () => {
+    it('should rethrow other errors as they are so BullMQ retries them, without delaying the job', async () => {
       const job = buildJob(0);
       claimMock.mockResolvedValue(claimOf(job));
-      const transient = new Error('ECONNRESET');
-      processMock.mockRejectedValue(transient);
+      const other = new Error('ECONNRESET');
+      processMock.mockRejectedValue(other);
 
-      await expect(consumer.process(job)).rejects.toBe(transient);
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBe(other);
+      expect(job.moveToDelayed).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('process — transient infrastructure errors', () => {
+    beforeEach(() => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    });
+
+    it.each(['ECONNREFUSED', 'ENOTFOUND', '57P01'])(
+      'should delay the job by the fixed wait with its lock token and throw DelayedError when the claim fails with %s',
+      async (code) => {
+        jest.useFakeTimers({ now: new Date('2026-12-21T10:00:00.000Z') });
+        const job = buildJob(1);
+        claimMock.mockRejectedValue(outage(code));
+
+        await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBeInstanceOf(
+          DelayedError,
+        );
+
+        expect(job.moveToDelayed).toHaveBeenCalledWith(
+          Date.now() + VIDEO_PROCESSING_INFRA_RETRY_DELAY_MS,
+          LOCK_TOKEN,
+        );
+        expect(processMock).not.toHaveBeenCalled();
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
+    it('should delay the job when the storage is unreachable after the claim', async () => {
+      const job = buildJob(0);
+      claimMock.mockResolvedValue(claimOf(job));
+      processMock.mockRejectedValue(outage('ECONNRESET'));
+
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBeInstanceOf(
+        DelayedError,
+      );
+      expect(job.moveToDelayed).toHaveBeenCalledTimes(1);
+    });
+
+    it('should drop the claimed token so a later failure without a new claim cannot use it', async () => {
+      const job = buildJob(ATTEMPTS - 1);
+      claimMock.mockResolvedValueOnce(claimOf(job));
+      processMock.mockRejectedValueOnce(outage());
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBeInstanceOf(
+        DelayedError,
+      );
+
+      // Next delivery: the claim itself fails for good (not an outage).
+      const lastJob = buildJob(ATTEMPTS);
+      Object.assign(lastJob, { data: job.data });
+      const bug = new Error('bug');
+      claimMock.mockRejectedValueOnce(bug);
+      await expect(consumer.process(lastJob, LOCK_TOKEN)).rejects.toBe(bug);
+      await consumer.onFailed(lastJob, bug);
+
+      expect(markFailedMock).not.toHaveBeenCalled();
+    });
+
+    it('should mark erro with the token of the new claim when the delivery after an outage fails for good', async () => {
+      const job = buildJob(0);
+      claimMock.mockResolvedValueOnce(claimOf(job));
+      processMock.mockRejectedValueOnce(outage());
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBeInstanceOf(
+        DelayedError,
+      );
+
+      const claim = await failAfterClaim(
+        job,
+        new VideoProcessingFailure(
+          VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+        ),
+      );
+
+      expect(markFailedMock).toHaveBeenCalledTimes(1);
+      expect(markFailedMock).toHaveBeenCalledWith(
+        job.data.videoId,
+        claim.token,
+        VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+      );
+    });
+
+    it('should rethrow the original error and keep the token when the job cannot be delayed', async () => {
+      jest.spyOn(Logger.prototype, 'error').mockImplementation();
+      const job = buildJob(ATTEMPTS);
+      const claim = claimOf(job);
+      claimMock.mockResolvedValue(claim);
+      const error = outage();
+      processMock.mockRejectedValue(error);
+      job.moveToDelayed.mockRejectedValue(new Error('Missing lock for job'));
+
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBe(error);
+      await consumer.onFailed(job, error);
+
+      expect(markFailedMock).toHaveBeenCalledWith(
+        job.data.videoId,
+        claim.token,
+        VIDEO_PROCESSING_FAILURE_REASONS.RETRIES_EXHAUSTED,
+      );
+    });
+
+    it('should not delay an unprocessable file', async () => {
+      const job = buildJob(0);
+      claimMock.mockResolvedValue(claimOf(job));
+      processMock.mockRejectedValue(
+        new VideoProcessingFailure(
+          VIDEO_PROCESSING_FAILURE_REASONS.PROBE_FAILED,
+          { cause: outage() },
+        ),
+      );
+
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBeInstanceOf(
+        UnrecoverableError,
+      );
+      expect(job.moveToDelayed).not.toHaveBeenCalled();
+    });
+
+    it('should not delay the job at the deadline, even when the hung call later fails with an outage', async () => {
+      jest.useFakeTimers();
+      const job = buildJob(0);
+      claimMock.mockResolvedValue(claimOf(job));
+      processMock.mockImplementation(
+        () =>
+          new Promise<boolean>((_resolve, reject) =>
+            setTimeout(() => reject(outage()), TIMEOUT_MS + 1000),
+          ),
+      );
+
+      const result = consumer.process(job, LOCK_TOKEN);
+      const settled = expect(result).rejects.toThrow(
+        VIDEO_PROCESSING_FAILURE_REASONS.PROCESSING_TIMEOUT,
+      );
+      await jest.advanceTimersByTimeAsync(TIMEOUT_MS + 1000);
+
+      await settled;
+      expect(job.moveToDelayed).not.toHaveBeenCalled();
+    });
+
+    it('should not delay without the lock token and follow the usual path', async () => {
+      const job = buildJob(0);
+      const error = outage();
+      claimMock.mockRejectedValue(error);
+
+      await expect(consumer.process(job)).rejects.toBe(error);
+      expect(job.moveToDelayed).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('worker loop', () => {
+    type FakeWorker = {
+      run: jest.Mock<Promise<void>, []>;
+      closing: Promise<void> | undefined;
+    };
+
+    function attachWorker(): FakeWorker {
+      const worker: FakeWorker = {
+        run: jest.fn<Promise<void>, []>(),
+        closing: undefined,
+      };
+      Object.assign(consumer, { _worker: worker });
+      return worker;
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    });
+
+    it('should call run() again after the restart delay when it rejects', async () => {
+      const worker = attachWorker();
+      worker.run
+        .mockRejectedValueOnce(new Error('Connection is closed.'))
+        .mockResolvedValueOnce(undefined);
+
+      consumer.start();
+      await jest.advanceTimersByTimeAsync(VIDEO_WORKER_RESTART_DELAY_MS - 1);
+      expect(worker.run).toHaveBeenCalledTimes(1);
+
+      await jest.advanceTimersByTimeAsync(1);
+      expect(worker.run).toHaveBeenCalledTimes(2);
+
+      // run() resolved: the worker closed, the loop is over.
+      await jest.advanceTimersByTimeAsync(VIDEO_WORKER_RESTART_DELAY_MS * 3);
+      expect(worker.run).toHaveBeenCalledTimes(2);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should not call run() again when it rejects while the worker is closing', async () => {
+      const worker = attachWorker();
+      worker.run.mockImplementationOnce(() => {
+        worker.closing = Promise.resolve();
+        return Promise.reject(new Error('Connection is closed.'));
+      });
+
+      consumer.start();
+      await jest.advanceTimersByTimeAsync(VIDEO_WORKER_RESTART_DELAY_MS * 3);
+
+      expect(worker.run).toHaveBeenCalledTimes(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('should not call run() again when the worker starts closing during the restart delay', async () => {
+      const worker = attachWorker();
+      worker.run.mockRejectedValueOnce(new Error('Connection is closed.'));
+
+      consumer.start();
+      await jest.advanceTimersByTimeAsync(1);
+      worker.closing = Promise.resolve();
+      await jest.advanceTimersByTimeAsync(VIDEO_WORKER_RESTART_DELAY_MS * 3);
+
+      expect(worker.run).toHaveBeenCalledTimes(1);
+    });
+
+    it('should keep restarting while run() keeps rejecting', async () => {
+      const worker = attachWorker();
+      worker.run.mockRejectedValue(new Error('Connection is closed.'));
+
+      consumer.start();
+      await jest.advanceTimersByTimeAsync(VIDEO_WORKER_RESTART_DELAY_MS * 3);
+
+      expect(worker.run).toHaveBeenCalledTimes(4);
+      worker.closing = Promise.resolve();
+      await jest.advanceTimersByTimeAsync(VIDEO_WORKER_RESTART_DELAY_MS);
     });
   });
 

@@ -4,7 +4,7 @@
 
 **Default behavior:** starting the environment means starting **only infrastructure services** (database, mail, object storage, queue, video worker) — **never** start the NestJS application server unless the user explicitly asks to run/serve the project (e.g., "rode o projeto", "suba o servidor", "run the app").
 
-`docker compose up -d` brings up every service, including `video-worker` (it runs `npm run start:worker:dev` as its container command). The API container (`nestjs-api`) only starts the container; the HTTP server still needs `npm run start:dev`.
+`docker compose up -d` brings up every service, including `video-worker` (it runs `npm run start:worker:dev` as its container command). Before the first `npm install` that command exits with 127; `video-worker` and `nestjs-api` have `restart: unless-stopped`, so Docker keeps restarting the worker (growing back-off, up to 1 min) until the dependencies exist — `docker compose restart video-worker` skips the wait. The API container (`nestjs-api`) only starts the container; the HTTP server still needs `npm run start:dev`.
 
 After starting infrastructure, always confirm the containers are up before proceeding:
 
@@ -215,7 +215,7 @@ Codes added in the second review ("Correções da segunda revisão" in `progress
 
 **Status** (`videos_status_enum`): `rascunho` (upload open) → `processando` (job queued or running) → `pronto` | `erro`. `failure_reason`: `SIZE_MISMATCH` (set by the API at complete), `PROBE_FAILED`, `SIZE_EXCEEDED`, `PROCESSING_TIMEOUT`, `RETRIES_EXHAUSTED` (set by the worker).
 
-**Sweeper:** queue `video-maintenance`, job `sweep-videos`, scheduler `video-sweeper`, every `VIDEO_SWEEP_INTERVAL_MS`. Aborts multiparts older than `VIDEO_STALE_UPLOAD_HOURS` and removes their drafts; re-enqueues videos stuck in `processando` longer than `VIDEO_PROCESSING_TIMEOUT_MS`. Consumers (`@Processor`) are registered **only** in `WorkerModule`; the API only produces jobs.
+**Sweeper:** queue `video-maintenance`, job `sweep-videos`, scheduler `video-sweeper`, every `VIDEO_SWEEP_INTERVAL_MS`. Aborts multiparts older than `VIDEO_STALE_UPLOAD_HOURS` and removes their drafts; re-enqueues videos stuck in `processando` longer than `VIDEO_PROCESSING_TIMEOUT_MS`; and, before that, enqueues a video in `processando` for more than `VIDEO_MISSING_JOB_GRACE_MS` (2 min, `src/video-processing/video-processing.constants.ts`) that has **no job at all** in `video-processing` (`VideoProcessingQueue.enqueueIfMissing`; an existing job in any state is left alone and `processing_started_at` is not touched). That covers an enqueue lost with Valkey down: `upload/complete` waits at most `VIDEO_ENQUEUE_TIMEOUT_MS` (3 s, `src/videos/videos.constants.ts`) for the `queue.add` — the ioredis offline queue would otherwise hold the request for minutes — and answers `200` with the video in `processando`. Consumers (`@Processor`) are registered **only** in `WorkerModule`; the API only produces jobs.
 
 **Environment variables** (keys in `.env.example`; add new keys to `.env` too):
 
@@ -259,6 +259,9 @@ docker compose exec nestjs-api npm run test:e2e -- videos-upload-flow        # o
 - `connected, listening on queue "video-processing"` — worker is up
 - `video <id>: processing started (attempt N)` / `video <id>: processing finished` — one job
 - `video <id>: attempt N failed (<message>); will retry` — transient failure, will retry
+- `video <id>: infrastructure unavailable (<message>); retrying in 15 s without spending an attempt` — Postgres or the storage unreachable (connection refused/reset/timed out, DNS, SQLSTATE class `08`, `57P01`–`57P03`; `isTransientInfrastructureError`): the job goes back to `delayed` with `job.moveToDelayed` + `DelayedError` (no attempt spent, no `failed` event) and the token of that run is dropped; the next delivery claims a new one. Repeats every `VIDEO_PROCESSING_INFRA_RETRY_DELAY_MS` (15 s) until the service is back
+- `video <id>: processando without a job; enqueued` — the sweeper enqueued a lost job (see "Sweeper")
+- `video-processing worker stopped with an error; restarting in 5 s` — `Worker.run()` rejected; it is called again after `VIDEO_WORKER_RESTART_DELAY_MS` unless the worker is closing. The `nestjs-api` and `video-worker` containers also have `restart: unless-stopped`
 - `video <id>: marked as erro (<REASON>)` — final failure, `failure_reason` recorded
 - `video <id>: not in processando; nothing to do` — a delivery found the video already finished (or gone)
 - `video <id>: run <token> lost ownership; pronto not written` / `…another run took over…` / `…not marked as erro (<REASON>); the run lost ownership` — a duplicate delivery lost to a newer run of the same video, which owns the status
