@@ -25,12 +25,16 @@ const ATTEMPTS = 3;
 
 type MoveToDelayed = jest.Mock<Promise<void>, [number, string?]>;
 
-function buildJob(attemptsMade: number): Job<ProcessVideoJobData> & {
+function buildJob(
+  attemptsMade: number,
+  timestamp = Date.now(),
+): Job<ProcessVideoJobData> & {
   moveToDelayed: MoveToDelayed;
 } {
   return {
     data: { videoId: randomUUID() },
     attemptsMade,
+    timestamp,
     opts: { attempts: ATTEMPTS },
     moveToDelayed: jest
       .fn<Promise<void>, [number, string?]>()
@@ -370,6 +374,24 @@ describe('VideoProcessingConsumer', () => {
         expect(jest.getTimerCount()).toBe(0);
       },
     );
+
+    it('should stop delaying once the job is older than the processing timeout, so the outage spends attempts', async () => {
+      const job = buildJob(0, Date.now() - TIMEOUT_MS - 1);
+      const error = outage('ENOTFOUND');
+      claimMock.mockRejectedValue(error);
+
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBe(error);
+      expect(job.moveToDelayed).not.toHaveBeenCalled();
+    });
+
+    it('should still delay a job created just inside the processing timeout', async () => {
+      const job = buildJob(0, Date.now() - TIMEOUT_MS + 1000);
+      claimMock.mockRejectedValue(outage());
+
+      await expect(consumer.process(job, LOCK_TOKEN)).rejects.toBeInstanceOf(
+        DelayedError,
+      );
+    });
 
     it('should delay the job when the storage is unreachable after the claim', async () => {
       const job = buildJob(0);

@@ -84,12 +84,26 @@ export class VideoProcessingConsumer extends WorkerHost {
       if (
         !attempt.timedOut &&
         !(error instanceof UnrecoverableError) &&
-        isTransientInfrastructureError(error)
+        isTransientInfrastructureError(error) &&
+        this.withinOutageWindow(job)
       ) {
         await this.delayAfterOutage(job, token, attempt, error);
       }
       throw error;
     }
+  }
+
+  /**
+   * Outage delays are bounded by the processing timeout counted from the job's
+   * creation (`job.timestamp`), not from the last claim: each claim renews
+   * `processing_started_at`, so without this bound an intermittent outage, or
+   * a host that never resolves (wrong `ENOTFOUND` config), would keep the
+   * video in `processando` forever. Past the window the error takes the usual
+   * attempts path and ends in `erro`/`RETRIES_EXHAUSTED`.
+   */
+  private withinOutageWindow(job: Job<ProcessVideoJobData>): boolean {
+    const createdAt = job.timestamp ?? Date.now();
+    return Date.now() - createdAt < this.config.processingTimeoutMs;
   }
 
   /**
